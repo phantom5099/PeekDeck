@@ -7,15 +7,18 @@
 #include "platform/shell_scanner.hpp"
 #include "platform/system_controls.hpp"
 
+#include <dwmapi.h>
 #include <ole2.h>
 #include <windowsx.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <sstream>
+#include <unordered_set>
 
 namespace peek::ui {
 
@@ -67,14 +70,21 @@ constexpr UINT kItemCmdToggleDockPin = 3111;
 constexpr UINT kItemCmdMoveToDeckBase = 3200;
 
 // 2x2 FolderDeck frosted menu IDs
-constexpr UINT kDeckCmdOpenPopup = 3301;
-constexpr UINT kDeckCmdNewDeck = 3302;
+constexpr UINT kDeckCmdRename = 3301;
 constexpr UINT kDeckCmdDissolve = 3303;
+constexpr wchar_t kRenameHostClass[] = L"PeekDeckInlineRenameHostClass";
 
 // Bottom Dock frosted menu IDs
 constexpr UINT kDockCmdOpen = 3401;
 constexpr UINT kDockCmdTogglePin = 3402;
 constexpr UINT kDockCmdCloseWin = 3403;
+
+// Background Tray App frosted menu IDs
+constexpr UINT kBgAppCmdOpen = 3501;
+constexpr UINT kBgAppCmdClose = 3502;
+constexpr UINT kBgAppCmdForceQuit = 3503;
+constexpr UINT kBgAppCmdOpenFolder = 3504;
+constexpr UINT kBgAppCmdToggleFav = 3505;
 
 D2D1_RECT_F ToD2DRect(core::DipRect r) noexcept {
     return D2D1::RectF(r.Left(), r.Top(), r.Right(), r.Bottom());
@@ -120,6 +130,7 @@ DesktopCanvasWindow::~DesktopCanvasWindow() {
         drop_registered_ = false;
     }
     drop_target_.Reset();
+    FinishInlineDeckRename(false);
     bottom_dock_.SetEnabled(false);
     window_ribbon_.Close();
     context_menu_.Close();
@@ -241,20 +252,39 @@ core::Status DesktopCanvasWindow::Initialize(
     PEEK_TRY(popup_.Create(instance_, gfx_, std::move(popup_cb)));
     PEEK_TRY(context_menu_.Create(instance_, gfx_));
     PEEK_TRY(window_ribbon_.Create(instance_, gfx_));
+    platform::DwmThumbnail::SetExcludedFromPeek(hwnd_, true);
+    platform::DwmThumbnail::SetExcludedFromPeek(popup_.Hwnd(), true);
 
     LoadShellConfig();
 
     BottomDockCallbacks dock_cb{};
     dock_cb.on_open_folder_stack = [this]() {
-        if (!workspace_.decks.empty()) {
-            OpenDeckAt(0);
+        context_menu_.Close();
+        bottom_dock_.HideSystemFlyout();
+        const std::size_t fav_idx = EnsureFavoritesDeckIndex();
+        if (popup_.IsVisible() && !popup_.IsClosing() && popup_.ActiveDeckIndex() == fav_idx) {
+            popup_.CloseAnimated();
+            bottom_dock_.SetFavoritesPopupOpen(false);
+        } else {
+            OpenDeckAt(fav_idx);
+            bottom_dock_.SetFavoritesPopupOpen(true);
         }
+    };
+    dock_cb.on_show_desktop = [this]() {
+        context_menu_.Close();
+        popup_.HideImmediate();
+        window_ribbon_.Close();
+        bottom_dock_.SetSuppressed(false);
+        platform::WindowTracker::ToggleShowDesktop(GetCurrentProcessId());
     };
     dock_cb.on_toggle_desktop_mode = [this]() {
         ToggleDesktopMode();
     };
     dock_cb.on_request_item_menu = [this](const DockItemContextInfo& info, core::PxPoint screen_pt) {
         ShowDockItemContextMenu(info, screen_pt);
+    };
+    dock_cb.on_request_bg_app_menu = [this](const platform::BackgroundTrayApp& app, core::PxPoint screen_pt) {
+        ShowBackgroundAppContextMenu(app, screen_pt);
     };
     PEEK_TRY(bottom_dock_.Create(instance_, gfx_, std::move(dock_cb)));
 
@@ -319,6 +349,7 @@ void DesktopCanvasWindow::SetPeekDesktopActive(bool active) noexcept {
         (void)RenderDesktop();
     } else {
         // Switch to Native Windows Desktop: dismiss menus/popup/drag, hide PeekDeck canvas completely, restore native icons
+        FinishInlineDeckRename(false);
         context_menu_.Close();
         popup_.HideImmediate();
         if (internal_drag_.has_value()) {
@@ -336,20 +367,10 @@ void DesktopCanvasWindow::SetPeekDesktopActive(bool active) noexcept {
     }
 
     tray_icon_.UpdateTooltip(peek_mode_active_);
-    bottom_dock_.SetPeekDesktopActive(peek_mode_active_);
-    if (!peek_mode_active_) {
-        platform::SystemControls::RestoreNativeTaskbarFailSafe();
-    } else if (shell_cfg_.auto_hide_native_taskbar) {
-        platform::SystemControls::SetNativeTaskbarHidden(true);
-    }
-    if (hwnd_ != nullptr) {
-        const core::PxRect work = platform::DesktopHost::GetPrimaryWorkAreaPx();
-        SetWindowPos(hwnd_, nullptr, work.x, work.y, std::max(1, work.width), std::max(1, work.height), SWP_NOZORDER | SWP_NOACTIVATE);
-        (void)surface_.Resize({std::max(1, work.width), std::max(1, work.height)});
-        if (peek_mode_active_) {
-            dirty_ = true;
-            (void)RenderDesktop();
-        }
+    ApplyShellConfig();
+    if (peek_mode_active_) {
+        dirty_ = true;
+        (void)RenderDesktop();
     }
 }
 
@@ -371,7 +392,8 @@ void DesktopCanvasWindow::SaveShellConfig() const {
 }
 
 void DesktopCanvasWindow::ApplyShellConfig() {
-    const bool hide_tb = peek_mode_active_ && shell_cfg_.enable_bottom_dock && shell_cfg_.auto_hide_native_taskbar;
+    const bool show_dock = peek_mode_active_ && shell_cfg_.enable_bottom_dock;
+    const bool hide_tb = show_dock && shell_cfg_.auto_hide_native_taskbar;
     platform::SystemControls::SetNativeTaskbarHidden(hide_tb);
     if (hwnd_ != nullptr) {
         const core::PxRect work = platform::DesktopHost::GetPrimaryWorkAreaPx();
@@ -380,8 +402,8 @@ void DesktopCanvasWindow::ApplyShellConfig() {
         dirty_ = true;
     }
     bottom_dock_.SetPeekDesktopActive(peek_mode_active_);
-    bottom_dock_.SetEnabled(shell_cfg_.enable_bottom_dock);
-    if (shell_cfg_.enable_bottom_dock) {
+    bottom_dock_.SetEnabled(show_dock);
+    if (show_dock) {
         bottom_dock_.RefreshState();
         POINT pt{};
         if (GetCursorPos(&pt)) {
@@ -466,23 +488,231 @@ void DesktopCanvasWindow::SyncHoverSprings() {
     hover_springs_.resize(workspace_.decks.size(), core::Spring1D(0.0f, {360.0f, 28.0f, 1.0f, 0.002f, 0.002f}));
 }
 
+void DesktopCanvasWindow::LoadFavoritesExtra() {
+    favorites_extra_.clear();
+    const std::string p = platform::SystemControls::GetAppDataFileUtf8("favorites_extra.json");
+    std::ifstream in(platform::Utf8ToWide(p).c_str(), std::ios::binary);
+    if (!in) return;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    favorites_extra_ = core::DockPinStore::DeserializeJson(ss.str());
+}
+
+void DesktopCanvasWindow::SaveFavoritesExtra() const {
+    const std::string p = platform::SystemControls::GetAppDataFileUtf8("favorites_extra.json");
+    std::ofstream out(platform::Utf8ToWide(p).c_str(), std::ios::binary | std::ios::trunc);
+    if (out) {
+        out << core::DockPinStore::SerializeJson(favorites_extra_);
+    }
+}
+
+bool DesktopCanvasWindow::IsPathUnderDesktopDir(std::string_view launch_path_utf8) {
+    if (launch_path_utf8.empty()) return false;
+    const std::string item_norm = core::DockPinStore::NormalizePathKey(launch_path_utf8);
+    auto matches_dir = [&](std::string dir) {
+        if (dir.empty()) return false;
+        std::string d = core::DockPinStore::NormalizePathKey(dir);
+        if (!d.empty() && d.back() != '\\') d.push_back('\\');
+        return item_norm.starts_with(d) &&
+               item_norm.find('\\', d.size()) == std::string::npos;
+    };
+    return matches_dir(platform::ShellScanner::GetUserDesktopDirUtf8()) ||
+           matches_dir(platform::ShellScanner::GetPublicDesktopDirUtf8());
+}
+
+std::optional<std::size_t> DesktopCanvasWindow::FindFavoritesDeckIndex() const noexcept {
+    for (std::size_t i = 0; i < workspace_.decks.size(); ++i) {
+        if (workspace_.decks[i].title_utf8 == "常用应用") {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+std::size_t DesktopCanvasWindow::EnsureFavoritesDeckIndex() {
+    if (const auto idx = FindFavoritesDeckIndex(); idx.has_value()) {
+        return *idx;
+    }
+    const std::size_t created =
+        layout_engine_.CreateEmptyDeckAt(workspace_, {0, 0}, "常用应用", CurrentMaxGridBounds());
+    SyncHoverSprings();
+    SaveLayout();
+    dirty_ = true;
+    return created;
+}
+
+bool DesktopCanvasWindow::IsPathInFavoritesDeck(std::string_view launch_path_utf8) const noexcept {
+    if (launch_path_utf8.empty()) return false;
+    const auto fav_idx = FindFavoritesDeckIndex();
+    if (!fav_idx.has_value() || *fav_idx >= workspace_.decks.size()) {
+        return false;
+    }
+    const std::string norm = core::DockPinStore::NormalizePathKey(launch_path_utf8);
+    for (const auto& it : workspace_.decks[*fav_idx].items) {
+        if (core::DockPinStore::NormalizePathKey(it.launch_path_utf8) == norm) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void DesktopCanvasWindow::AddPathToFavoritesDeck(
+    std::string_view launch_path_utf8,
+    std::string_view preferred_label_utf8) {
+    if (launch_path_utf8.empty() || IsPathInFavoritesDeck(launch_path_utf8)) {
+        return;
+    }
+
+    const std::size_t fav_idx = EnsureFavoritesDeckIndex();
+    const std::string norm = core::DockPinStore::NormalizePathKey(launch_path_utf8);
+
+    // 1. If the item is currently sitting on the Desktop as a 1x1 standalone icon, move it into 常用应用.
+    bool moved = false;
+    for (std::size_t i = 0; i < workspace_.standalone_items.size(); ++i) {
+        if (core::DockPinStore::NormalizePathKey(workspace_.standalone_items[i].item.launch_path_utf8) == norm) {
+            moved = layout_engine_.MoveStandaloneIntoDeck(workspace_, i, fav_idx);
+            break;
+        }
+    }
+
+    // 2. Else if the item is inside another FolderDeck, move it into 常用应用.
+    if (!moved) {
+        for (std::size_t d = 0; d < workspace_.decks.size(); ++d) {
+            if (d == fav_idx) continue;
+            auto& items = workspace_.decks[d].items;
+            for (std::size_t k = 0; k < items.size(); ++k) {
+                if (core::DockPinStore::NormalizePathKey(items[k].launch_path_utf8) == norm) {
+                    core::DeckItem extracted = std::move(items[k]);
+                    items.erase(items.begin() + static_cast<std::ptrdiff_t>(k));
+                    workspace_.decks[fav_idx].items.push_back(std::move(extracted));
+                    moved = true;
+                    break;
+                }
+            }
+            if (moved) break;
+        }
+    }
+
+    // 3. Else create a new DeckItem for an external app/file (e.g. from Bottom Dock or Background Apps).
+    if (!moved) {
+        auto item_res = platform::ShellScanner::MakeItemFromPath(launch_path_utf8, workspace_.next_item_id++);
+        if (!item_res) {
+            return;
+        }
+        std::string clean_label(preferred_label_utf8);
+        if (clean_label.empty()) {
+            clean_label = item_res->display_name_utf8;
+        }
+        if (clean_label.size() > 4) {
+            const std::string tail = core::DockPinStore::NormalizePathKey(clean_label.substr(clean_label.size() - 4));
+            if (tail == ".exe" || tail == ".lnk" || tail == ".url") {
+                clean_label.resize(clean_label.size() - 4);
+            }
+        }
+        if (!clean_label.empty()) {
+            item_res->display_name_utf8 = clean_label;
+        }
+        LoadSingleItemIconAsync(*item_res);
+        workspace_.decks[fav_idx].items.push_back(std::move(*item_res));
+
+        if (!IsPathUnderDesktopDir(launch_path_utf8)) {
+            std::erase_if(favorites_extra_, [&](const core::DockPinnedApp& p) {
+                return core::DockPinStore::NormalizePathKey(p.launch_path_utf8) == norm;
+            });
+            favorites_extra_.push_back({norm, clean_label, std::string(launch_path_utf8)});
+            SaveFavoritesExtra();
+        }
+    }
+
+    SaveLayout();
+    if (popup_.IsVisible() && popup_.ActiveDeckIndex() < workspace_.decks.size()) {
+        popup_.RefreshDeck(workspace_.decks[popup_.ActiveDeckIndex()], icons_);
+    }
+    dirty_ = true;
+    (void)RenderDesktop();
+}
+
+void DesktopCanvasWindow::RemovePathFromFavoritesDeck(std::string_view launch_path_utf8) {
+    if (launch_path_utf8.empty()) return;
+    const auto fav_opt = FindFavoritesDeckIndex();
+    if (!fav_opt.has_value() || *fav_opt >= workspace_.decks.size()) {
+        return;
+    }
+    const std::size_t fav_idx = *fav_opt;
+    const std::string norm = core::DockPinStore::NormalizePathKey(launch_path_utf8);
+
+    auto& items = workspace_.decks[fav_idx].items;
+    bool changed = false;
+    for (std::size_t k = 0; k < items.size();) {
+        if (core::DockPinStore::NormalizePathKey(items[k].launch_path_utf8) == norm) {
+            if (IsPathUnderDesktopDir(items[k].launch_path_utf8)) {
+                const core::GridCell pref{workspace_.decks[fav_idx].grid_col, workspace_.decks[fav_idx].grid_row + 2};
+                (void)layout_engine_.ExtractItemFromDeckToDesktop(
+                    workspace_, fav_idx, k, pref, CurrentMaxGridBounds());
+            } else {
+                items.erase(items.begin() + static_cast<std::ptrdiff_t>(k));
+            }
+            changed = true;
+        } else {
+            ++k;
+        }
+    }
+
+    const auto prev_extra = favorites_extra_.size();
+    std::erase_if(favorites_extra_, [&](const core::DockPinnedApp& p) {
+        return core::DockPinStore::NormalizePathKey(p.launch_path_utf8) == norm;
+    });
+    if (favorites_extra_.size() != prev_extra) {
+        SaveFavoritesExtra();
+    }
+
+    if (changed) {
+        SaveLayout();
+        if (popup_.IsVisible() && popup_.ActiveDeckIndex() == fav_idx) {
+            popup_.RefreshDeck(workspace_.decks[fav_idx], icons_);
+        }
+        dirty_ = true;
+        (void)RenderDesktop();
+    }
+}
+
 void DesktopCanvasWindow::RescanDesktopAndLoadIcons() {
     StopAsyncIconLoading();
+    LoadFavoritesExtra();
     auto items_res = platform::ShellScanner::ScanAllDesktopItems();
     if (!items_res) {
         core::LogError(items_res.error().Format());
         return;
     }
 
+    std::vector<core::DeckItem> live_items = std::move(*items_res);
+    std::unordered_set<std::string> seen_paths;
+    std::uint64_t max_id = 1;
+    for (const auto& it : live_items) {
+        seen_paths.insert(core::DockPinStore::NormalizePathKey(it.launch_path_utf8));
+        max_id = std::max(max_id, it.id.Raw() + 1);
+    }
+    for (const auto& extra : favorites_extra_) {
+        const std::string key = core::DockPinStore::NormalizePathKey(extra.launch_path_utf8);
+        if (key.empty() || seen_paths.contains(key)) continue;
+        if (auto extra_item = platform::ShellScanner::MakeItemFromPath(extra.launch_path_utf8, max_id++); extra_item) {
+            if (!extra.label_utf8.empty()) {
+                extra_item->display_name_utf8 = extra.label_utf8;
+            }
+            seen_paths.insert(key);
+            live_items.push_back(std::move(*extra_item));
+        }
+    }
+
     const core::GridCell bounds = CurrentMaxGridBounds();
     if (auto saved_txt = platform::ShellScanner::ReadTextFileUtf8(LayoutFilePathUtf8()); saved_txt) {
         if (auto snap = core::LayoutSerializer::Deserialize(*saved_txt); snap) {
-            workspace_ = core::LayoutSerializer::Reconcile(*snap, *items_res, layout_engine_, bounds);
+            workspace_ = core::LayoutSerializer::Reconcile(*snap, live_items, layout_engine_, bounds);
         } else {
-            workspace_ = platform::ShellScanner::BuildDefaultWorkspace(*items_res, layout_engine_, bounds);
+            workspace_ = platform::ShellScanner::BuildDefaultWorkspace(live_items, layout_engine_, bounds);
         }
     } else {
-        workspace_ = platform::ShellScanner::BuildDefaultWorkspace(*items_res, layout_engine_, bounds);
+        workspace_ = platform::ShellScanner::BuildDefaultWorkspace(live_items, layout_engine_, bounds);
     }
 
     SyncHoverSprings();
@@ -662,6 +892,11 @@ bool DesktopCanvasWindow::TickFrame(float dt_seconds) {
         any_active = true;
     }
     const bool ribbon_open = window_ribbon_.IsVisible();
+    const auto fav_idx = FindFavoritesDeckIndex();
+    const bool fav_popup_open =
+        popup_.IsVisible() && !popup_.IsClosing() &&
+        fav_idx.has_value() && popup_.ActiveDeckIndex() == *fav_idx;
+    bottom_dock_.SetFavoritesPopupOpen(fav_popup_open);
     bottom_dock_.SetSuppressed(ribbon_open);
     if (bottom_dock_.TickAnimation(dt_seconds)) {
         any_active = true;
@@ -893,9 +1128,11 @@ core::Status DesktopCanvasWindow::RenderDesktop() {
         }
 
         const std::wstring wtitle = platform::Utf8ToWide(deck.title_utf8);
-        const D2D1_RECT_F shadow_rc = D2D1::RectF(label.Left() + 1.0f, label.Top() + 1.0f, label.Right() + 1.0f, label.Bottom() + 1.0f);
-        dc->DrawTextW(wtitle.c_str(), static_cast<UINT32>(wtitle.size()), folder_title_format_.Get(), shadow_rc, text_shadow_brush_.Get());
-        dc->DrawTextW(wtitle.c_str(), static_cast<UINT32>(wtitle.size()), folder_title_format_.Get(), ToD2DRect(label), text_brush_.Get());
+        if (label.width > 1.0f && label.height > 1.0f) {
+            const D2D1_RECT_F shadow_rc = D2D1::RectF(label.Left() + 1.0f, label.Top() + 1.0f, label.Right() + 1.0f, label.Bottom() + 1.0f);
+            dc->DrawTextW(wtitle.c_str(), static_cast<UINT32>(wtitle.size()), folder_title_format_.Get(), shadow_rc, text_shadow_brush_.Get());
+            dc->DrawTextW(wtitle.c_str(), static_cast<UINT32>(wtitle.size()), folder_title_format_.Get(), ToD2DRect(label), text_brush_.Get());
+        }
     };
 
     // 1. Render 2x2 Frosted Large Folder Decks
@@ -923,10 +1160,11 @@ core::Status DesktopCanvasWindow::RenderDesktop() {
             continue;
         }
 
+        const bool is_renaming = renaming_deck_idx_.has_value() && *renaming_deck_idx_ == i;
         draw_deck_card_full(
             deck,
             card,
-            layout_engine_.ComputeDeckLabelRect(deck),
+            is_renaming ? core::DipRect{} : layout_engine_.ComputeDeckLabelRect(deck),
             (hover > 0.35f || is_merge_target) ? card_hover_brush_.Get() : card_bg_brush_.Get(),
             is_merge_target ? drop_slot_border_brush_.Get() : card_border_brush_.Get(),
             is_merge_target ? 2.4f : (1.15f + hover * 0.5f),
@@ -1358,11 +1596,11 @@ void DesktopCanvasWindow::ShowStandaloneContextMenu(std::size_t standalone_idx) 
         model.items.push_back(std::move(move_item));
     }
     model.items.push_back({kItemCmdCreateDeckAndMove, L"\uF12B", "新建大文件夹并移入", "", false, false, true, false, {}});
-    const bool is_pinned_dock = bottom_dock_.IsPathPinned(item_copy.launch_path_utf8);
+    const bool in_fav = IsPathInFavoritesDeck(item_copy.launch_path_utf8);
     model.items.push_back({
         kItemCmdToggleDockPin,
-        is_pinned_dock ? L"\uE77A" : L"\uE718",
-        is_pinned_dock ? "从底部常用栏移除" : "固定到底部常用栏",
+        in_fav ? L"\uE735" : L"\uE734",
+        in_fav ? "从常用应用移除" : "加入常用应用",
         "",
         false,
         false,
@@ -1417,10 +1655,10 @@ void DesktopCanvasWindow::ShowStandaloneContextMenu(std::size_t standalone_idx) 
                 dirty_ = true;
                 (void)RenderDesktop();
             } else if (cmd == kItemCmdToggleDockPin) {
-                if (bottom_dock_.IsPathPinned(item_copy.launch_path_utf8)) {
-                    bottom_dock_.UnpinByKeyOrPath(item_copy.launch_path_utf8);
+                if (IsPathInFavoritesDeck(item_copy.launch_path_utf8)) {
+                    RemovePathFromFavoritesDeck(item_copy.launch_path_utf8);
                 } else {
-                    bottom_dock_.PinAppOrFile(item_copy.launch_path_utf8, item_copy.display_name_utf8);
+                    AddPathToFavoritesDeck(item_copy.launch_path_utf8, item_copy.display_name_utf8);
                 }
             } else if (cmd == kItemCmdShowMoreNative) {
                 (void)platform::ShowItemShellContextMenu(hwnd_, item_copy.launch_path_utf8, sp, nullptr);
@@ -1433,30 +1671,18 @@ void DesktopCanvasWindow::ShowDeckContextMenu(std::size_t deck_idx) noexcept {
     POINT sp{};
     GetCursorPos(&sp);
 
-    const core::GridCell deck_cell{workspace_.decks[deck_idx].grid_col, workspace_.decks[deck_idx].grid_row};
     ContextMenuModel model{};
-    model.quick_actions = {
-        {kDeckCmdOpenPopup, L"\uE740", "展开", true, false},
-        {kDeckCmdNewDeck, L"\uF12B", "新收纳", true, false},
-        {kDeckCmdDissolve, L"\uE74D", "解散", true, true},
-    };
     model.items = {
-        {kDeckCmdOpenPopup, L"\uE740", "展开大文件夹卡片", "", false, false, true, false, {}},
-        {kDeckCmdDissolve, L"\uE8DE", "解散大文件夹（移回桌面）", "", false, false, true, true, {}},
+        {kDeckCmdRename, L"\uE8AC", "改名", "", false, false, true, false, {}},
+        {kDeckCmdDissolve, L"\uE8DE", "解散", "", false, false, true, true, {}},
     };
 
     context_menu_.Open(
         std::move(model),
         {sp.x, sp.y},
-        [this, deck_idx, deck_cell](std::uint32_t cmd) {
-            if (cmd == kDeckCmdOpenPopup) {
-                OpenDeckAt(deck_idx);
-            } else if (cmd == kDeckCmdNewDeck) {
-                layout_engine_.CreateEmptyDeckAt(workspace_, {deck_cell.col + 2, deck_cell.row}, "新建收纳盒", CurrentMaxGridBounds());
-                SyncHoverSprings();
-                SaveLayout();
-                dirty_ = true;
-                (void)RenderDesktop();
+        [this, deck_idx](std::uint32_t cmd) {
+            if (cmd == kDeckCmdRename) {
+                BeginInlineDeckRename(deck_idx);
             } else if (cmd == kDeckCmdDissolve) {
                 if (layout_engine_.DissolveDeckToDesktop(workspace_, deck_idx, CurrentMaxGridBounds())) {
                     SyncHoverSprings();
@@ -1466,6 +1692,214 @@ void DesktopCanvasWindow::ShowDeckContextMenu(std::size_t deck_idx) noexcept {
                 }
             }
         });
+}
+
+LRESULT CALLBACK DesktopCanvasWindow::RenameHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+    auto* self = reinterpret_cast<DesktopCanvasWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
+        self = static_cast<DesktopCanvasWindow*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        return TRUE;
+    }
+    if (self != nullptr) {
+        if (msg == WM_CTLCOLOREDIT) {
+            HDC hdc = reinterpret_cast<HDC>(wp);
+            SetTextColor(hdc, RGB(248, 250, 255));
+            SetBkColor(hdc, RGB(22, 28, 42));
+            return reinterpret_cast<LRESULT>(self->rename_bg_brush_);
+        }
+        if (msg == WM_PAINT) {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            FillRect(hdc, &rc, self->rename_bg_brush_);
+            HPEN pen = CreatePen(PS_SOLID, 1, RGB(78, 208, 255));
+            HGDIOBJ old_pen = SelectObject(hdc, pen);
+            HGDIOBJ old_br = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+            SelectObject(hdc, old_br);
+            SelectObject(hdc, old_pen);
+            DeleteObject(pen);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK DesktopCanvasWindow::RenameEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+    auto* self = reinterpret_cast<DesktopCanvasWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (self == nullptr || self->orig_edit_proc_ == nullptr) {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_RETURN) {
+            if (!self->closing_rename_) {
+                self->closing_rename_ = true;
+                PostMessageW(self->hwnd_, kWmFinishDeckRename, 1, 0);
+            }
+            return 0;
+        }
+        if (wp == VK_ESCAPE) {
+            if (!self->closing_rename_) {
+                self->closing_rename_ = true;
+                PostMessageW(self->hwnd_, kWmFinishDeckRename, 0, 0);
+            }
+            return 0;
+        }
+    }
+    if (msg == WM_CHAR && (wp == L'\r' || wp == L'\n' || wp == 27)) {
+        return 0;
+    }
+    if (msg == WM_KILLFOCUS && !self->closing_rename_) {
+        self->closing_rename_ = true;
+        PostMessageW(self->hwnd_, kWmFinishDeckRename, 1, 0);
+    }
+    return CallWindowProcW(self->orig_edit_proc_, hwnd, msg, wp, lp);
+}
+
+void DesktopCanvasWindow::BeginInlineDeckRename(std::size_t deck_idx) noexcept {
+    if (deck_idx >= workspace_.decks.size() || hwnd_ == nullptr) return;
+    FinishInlineDeckRename(false);
+    popup_.HideImmediate();
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &DesktopCanvasWindow::RenameHostWndProc;
+    wc.hInstance = instance_;
+    wc.hCursor = LoadCursorW(nullptr, IDC_IBEAM);
+    wc.lpszClassName = kRenameHostClass;
+    RegisterClassExW(&wc);
+
+    const float dpi = surface_.DpiScale();
+    const core::DipRect lbl_dip = layout_engine_.ComputeDeckLabelRect(workspace_.decks[deck_idx]);
+    const float box_w_dip = std::max(148.0f, lbl_dip.width + 14.0f);
+    const float box_h_dip = 28.0f;
+    const core::DipRect box_dip{
+        lbl_dip.Center().x - box_w_dip * 0.5f,
+        lbl_dip.Center().y - box_h_dip * 0.5f,
+        box_w_dip,
+        box_h_dip,
+    };
+    const core::PxRect local_px = core::ToPx(box_dip, dpi);
+    POINT tl{local_px.x, local_px.y};
+    ClientToScreen(hwnd_, &tl);
+
+    rename_bg_brush_ = CreateSolidBrush(RGB(22, 28, 42));
+    const int font_h = -std::max(12, static_cast<int>(std::lround(13.0f * dpi)));
+    rename_font_ = CreateFontW(
+        font_h, 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+
+    renaming_deck_idx_ = deck_idx;
+    closing_rename_ = false;
+
+    rename_hwnd_ = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        kRenameHostClass,
+        L"",
+        WS_POPUP | WS_CLIPCHILDREN,
+        tl.x,
+        tl.y,
+        local_px.width,
+        local_px.height,
+        nullptr,
+        nullptr,
+        instance_,
+        this);
+    if (rename_hwnd_ == nullptr) {
+        FinishInlineDeckRename(false);
+        return;
+    }
+
+    const DWM_WINDOW_CORNER_PREFERENCE corner = DWMWCP_ROUNDSMALL;
+    (void)DwmSetWindowAttribute(rename_hwnd_, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+
+    const int pad_x = std::max(4, static_cast<int>(std::lround(6.0f * dpi)));
+    const int pad_y = std::max(2, static_cast<int>(std::lround(4.0f * dpi)));
+    const std::wstring init_txt = platform::Utf8ToWide(workspace_.decks[deck_idx].title_utf8);
+    rename_edit_hwnd_ = CreateWindowExW(
+        0,
+        L"EDIT",
+        init_txt.c_str(),
+        WS_CHILD | WS_VISIBLE | ES_CENTER | ES_AUTOHSCROLL,
+        pad_x,
+        pad_y,
+        std::max(20, local_px.width - pad_x * 2),
+        std::max(14, local_px.height - pad_y * 2),
+        rename_hwnd_,
+        nullptr,
+        instance_,
+        nullptr);
+    if (rename_edit_hwnd_ == nullptr) {
+        FinishInlineDeckRename(false);
+        return;
+    }
+
+    SendMessageW(rename_edit_hwnd_, WM_SETFONT, reinterpret_cast<WPARAM>(rename_font_), TRUE);
+    SendMessageW(rename_edit_hwnd_, EM_SETLIMITTEXT, 40, 0);
+    SetWindowLongPtrW(rename_edit_hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    orig_edit_proc_ = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(rename_edit_hwnd_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&DesktopCanvasWindow::RenameEditSubclassProc)));
+
+    dirty_ = true;
+    (void)RenderDesktop();
+
+    ShowWindow(rename_hwnd_, SW_SHOW);
+    SetForegroundWindow(rename_hwnd_);
+    SetFocus(rename_edit_hwnd_);
+    SendMessageW(rename_edit_hwnd_, EM_SETSEL, 0, -1);
+}
+
+void DesktopCanvasWindow::FinishInlineDeckRename(bool commit) noexcept {
+    closing_rename_ = true;
+    if (commit && renaming_deck_idx_.has_value() && *renaming_deck_idx_ < workspace_.decks.size() &&
+        rename_edit_hwnd_ != nullptr && IsWindow(rename_edit_hwnd_)) {
+        wchar_t buf[128]{};
+        const int len = GetWindowTextW(rename_edit_hwnd_, buf, static_cast<int>(std::size(buf)));
+        std::wstring wnew = len > 0 ? std::wstring(buf, static_cast<std::size_t>(len)) : L"";
+        while (!wnew.empty() && (wnew.front() == L' ' || wnew.front() == L'\t')) wnew.erase(wnew.begin());
+        while (!wnew.empty() && (wnew.back() == L' ' || wnew.back() == L'\t')) wnew.pop_back();
+        if (!wnew.empty()) {
+            const std::size_t idx = *renaming_deck_idx_;
+            workspace_.decks[idx].title_utf8 = platform::WideToUtf8(wnew);
+            SaveLayout();
+            if (popup_.IsVisible()) {
+                popup_.RefreshDeck(workspace_.decks[idx], icons_);
+            }
+        }
+    }
+
+    if (rename_edit_hwnd_ != nullptr && IsWindow(rename_edit_hwnd_) && orig_edit_proc_ != nullptr) {
+        SetWindowLongPtrW(rename_edit_hwnd_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig_edit_proc_));
+    }
+    rename_edit_hwnd_ = nullptr;
+    orig_edit_proc_ = nullptr;
+
+    if (rename_hwnd_ != nullptr && IsWindow(rename_hwnd_)) {
+        DestroyWindow(rename_hwnd_);
+    }
+    rename_hwnd_ = nullptr;
+
+    if (rename_font_ != nullptr) {
+        DeleteObject(rename_font_);
+        rename_font_ = nullptr;
+    }
+    if (rename_bg_brush_ != nullptr) {
+        DeleteObject(rename_bg_brush_);
+        rename_bg_brush_ = nullptr;
+    }
+
+    const bool was_active = renaming_deck_idx_.has_value();
+    renaming_deck_idx_.reset();
+    closing_rename_ = false;
+    if (was_active) {
+        dirty_ = true;
+        (void)RenderDesktop();
+    }
 }
 
 void DesktopCanvasWindow::ShowPopupItemContextMenu(
@@ -1486,11 +1920,11 @@ void DesktopCanvasWindow::ShowPopupItemContextMenu(
         {kItemCmdDelete, L"\uE74D", "删除", true, true},
         {kItemCmdProperties, L"\uE946", "属性", true, false},
     };
-    const bool is_pinned_dock = bottom_dock_.IsPathPinned(chosen.launch_path_utf8);
+    const bool in_fav = IsPathInFavoritesDeck(chosen.launch_path_utf8);
     model.items = {
         {kItemCmdOpen, L"\uE8E5", "打开", "", false, false, true, false, {}},
         {kItemCmdExtractToDesktop, L"\uE8A7", "移出到桌面（单独摆放）", "", false, false, true, false, {}},
-        {kItemCmdToggleDockPin, is_pinned_dock ? L"\uE77A" : L"\uE718", is_pinned_dock ? "从底部常用栏移除" : "固定到底部常用栏", "", false, false, true, false, {}},
+        {kItemCmdToggleDockPin, in_fav ? L"\uE735" : L"\uE734", in_fav ? "从常用应用移除" : "加入常用应用", "", false, false, true, false, {}},
         ContextMenuItem::Separator(),
         {kItemCmdShowMoreNative, L"\uE712", "显示更多系统选项", "", false, false, true, false, {}},
     };
@@ -1539,10 +1973,10 @@ void DesktopCanvasWindow::ShowPopupItemContextMenu(
                     }
                 }
             } else if (cmd == kItemCmdToggleDockPin) {
-                if (bottom_dock_.IsPathPinned(chosen.launch_path_utf8)) {
-                    bottom_dock_.UnpinByKeyOrPath(chosen.launch_path_utf8);
+                if (IsPathInFavoritesDeck(chosen.launch_path_utf8)) {
+                    RemovePathFromFavoritesDeck(chosen.launch_path_utf8);
                 } else {
-                    bottom_dock_.PinAppOrFile(chosen.launch_path_utf8, chosen.display_name_utf8);
+                    AddPathToFavoritesDeck(chosen.launch_path_utf8, chosen.display_name_utf8);
                 }
             } else if (cmd == kItemCmdProperties) {
                 (void)platform::ShellScanner::ShowProperties(hwnd_, chosen.launch_path_utf8);
@@ -1567,6 +2001,7 @@ void DesktopCanvasWindow::ShowPopupItemContextMenu(
 void DesktopCanvasWindow::ShowDockItemContextMenu(
     const DockItemContextInfo& info,
     core::PxPoint screen_pt) noexcept {
+    const bool in_fav = IsPathInFavoritesDeck(info.launch_path_utf8);
     ContextMenuModel model{};
     model.items.push_back({
         kDockCmdOpen,
@@ -1581,12 +2016,12 @@ void DesktopCanvasWindow::ShowDockItemContextMenu(
     });
     model.items.push_back({
         kDockCmdTogglePin,
-        info.is_pinned ? L"\uE77A" : L"\uE718",
-        info.is_pinned ? "从底部常用栏移除" : "固定到底部常用栏",
+        in_fav ? L"\uE735" : L"\uE734",
+        in_fav ? "从常用应用移除" : "加入常用应用",
         "",
         false,
         false,
-        info.is_pinned || !info.launch_path_utf8.empty(),
+        in_fav || !info.launch_path_utf8.empty(),
         false,
         {},
     });
@@ -1605,21 +2040,116 @@ void DesktopCanvasWindow::ShowDockItemContextMenu(
         });
     }
 
+    bottom_dock_.SetContextMenuOpen(true);
     context_menu_.Open(
         std::move(model),
         screen_pt,
         [this, info](std::uint32_t cmd) {
             if (cmd == kDockCmdOpen && !info.launch_path_utf8.empty()) {
                 (void)platform::ShellScanner::LaunchItem(info.launch_path_utf8);
-            } else if (cmd == kDockCmdTogglePin) {
-                if (info.is_pinned) {
-                    bottom_dock_.UnpinByKeyOrPath(!info.launch_path_utf8.empty() ? info.launch_path_utf8 : info.key_lower);
-                } else if (!info.launch_path_utf8.empty()) {
-                    bottom_dock_.PinAppOrFile(info.launch_path_utf8, info.label_utf8);
+            } else if (cmd == kDockCmdTogglePin && !info.launch_path_utf8.empty()) {
+                if (IsPathInFavoritesDeck(info.launch_path_utf8)) {
+                    RemovePathFromFavoritesDeck(info.launch_path_utf8);
+                } else {
+                    AddPathToFavoritesDeck(info.launch_path_utf8, info.label_utf8);
                 }
             } else if (cmd == kDockCmdCloseWin && info.primary_hwnd != nullptr) {
                 platform::WindowTracker::CloseWindowGracefully(info.primary_hwnd);
             }
+        },
+        [this]() {
+            bottom_dock_.SetContextMenuOpen(false);
+        });
+}
+
+void DesktopCanvasWindow::ShowBackgroundAppContextMenu(
+    const platform::BackgroundTrayApp& app,
+    core::PxPoint screen_pt) noexcept {
+    const bool in_fav = IsPathInFavoritesDeck(app.exe_path_utf8);
+    ContextMenuModel model{};
+    model.items.push_back({
+        kBgAppCmdOpen,
+        L"\uE8E5",
+        "打开 " + app.name_utf8,
+        "",
+        false,
+        false,
+        true,
+        false,
+        {},
+    });
+    if (!app.exe_path_utf8.empty()) {
+        model.items.push_back({
+            kBgAppCmdToggleFav,
+            in_fav ? L"\uE735" : L"\uE734",
+            in_fav ? "从常用应用移除" : "加入常用应用",
+            "",
+            false,
+            false,
+            true,
+            false,
+            {},
+        });
+        model.items.push_back({
+            kBgAppCmdOpenFolder,
+            L"\uEC50",
+            "打开文件位置",
+            "",
+            false,
+            false,
+            true,
+            false,
+            {},
+        });
+    }
+    model.items.push_back(ContextMenuItem::Separator());
+    model.items.push_back({
+        kBgAppCmdClose,
+        L"\uE8BB",
+        "关闭窗口",
+        "",
+        false,
+        false,
+        true,
+        false,
+        {},
+    });
+    model.items.push_back({
+        kBgAppCmdForceQuit,
+        L"\uE7E8",
+        "彻底退出",
+        "",
+        false,
+        false,
+        true,
+        true,
+        {},
+    });
+
+    bottom_dock_.SetContextMenuOpen(true);
+    context_menu_.Open(
+        std::move(model),
+        screen_pt,
+        [this, app](std::uint32_t cmd) {
+            if (cmd == kBgAppCmdOpen) {
+                platform::SystemControls::WakeBackgroundApp(app);
+            } else if (cmd == kBgAppCmdToggleFav && !app.exe_path_utf8.empty()) {
+                if (IsPathInFavoritesDeck(app.exe_path_utf8)) {
+                    RemovePathFromFavoritesDeck(app.exe_path_utf8);
+                } else {
+                    AddPathToFavoritesDeck(app.exe_path_utf8, app.name_utf8);
+                }
+            } else if (cmd == kBgAppCmdOpenFolder && !app.exe_path_utf8.empty()) {
+                const std::wstring arg = L"/select,\"" + platform::Utf8ToWide(app.exe_path_utf8) + L"\"";
+                ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+            } else if (cmd == kBgAppCmdClose) {
+                platform::SystemControls::CloseBackgroundApp(app, false);
+            } else if (cmd == kBgAppCmdForceQuit) {
+                platform::SystemControls::CloseBackgroundApp(app, true);
+            }
+        },
+        [this]() {
+            bottom_dock_.SetContextMenuOpen(false);
         });
 }
 
@@ -1685,39 +2215,6 @@ LRESULT DesktopCanvasWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noexc
                         if (shell_cfg_.enable_bottom_dock && !window_ribbon_.IsVisible()) {
                             bottom_dock_.UpdateAutoDodge(pt);
                         }
-
-                        const core::PxRect mon = platform::DesktopHost::GetPrimaryMonitorRectPx();
-                        const bool mouse_down =
-                            (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
-                            (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-
-                        const bool in_corner =
-                            pt.x >= mon.x && pt.x <= mon.x + 2 &&
-                            pt.y >= mon.y && pt.y <= mon.y + 2;
-                        const bool far_corner =
-                            pt.x > mon.x + 48 || pt.y > mon.y + 48;
-
-                        if (far_corner) {
-                            hot_corner_armed_ = true;
-                            hot_corner_dwell_ticks_ = 0;
-                        } else if (in_corner && hot_corner_armed_ && !window_ribbon_.IsVisible()) {
-                            if (!mouse_down && !platform::WindowTracker::IsForegroundFullscreenApp(GetCurrentProcessId())) {
-                                ++hot_corner_dwell_ticks_;
-                                if (hot_corner_dwell_ticks_ >= 3) {
-                                    hot_corner_armed_ = false;
-                                    hot_corner_dwell_ticks_ = 0;
-                                    context_menu_.Close();
-                                    popup_.HideImmediate();
-                                    bottom_dock_.HideSystemFlyout();
-                                    window_ribbon_.Open();
-                                    bottom_dock_.SetSuppressed(true);
-                                }
-                            } else {
-                                hot_corner_dwell_ticks_ = 0;
-                            }
-                        } else if (!in_corner) {
-                            hot_corner_dwell_ticks_ = 0;
-                        }
                     }
                     return 0;
                 }
@@ -1732,6 +2229,10 @@ LRESULT DesktopCanvasWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noexc
                 if (peek_mode_active_) {
                     (void)RenderDesktop();
                 }
+                return 0;
+
+            case kWmFinishDeckRename:
+                FinishInlineDeckRename(wp != 0);
                 return 0;
 
             case platform::kWmTrayCallback:
@@ -1786,9 +2287,16 @@ LRESULT DesktopCanvasWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noexc
                     (void)RenderDesktop();
                     return 0;
                 }
+                if (wp == VK_F2 && selected_hit_.kind == core::DesktopHitKind::Deck) {
+                    BeginInlineDeckRename(selected_hit_.index);
+                    return 0;
+                }
                 break;
 
             case WM_LBUTTONDOWN: {
+                if (renaming_deck_idx_.has_value()) {
+                    FinishInlineDeckRename(true);
+                }
                 const core::DipPoint pt = core::ToDip(
                     core::PxPoint{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)},
                     surface_.DpiScale());
@@ -1935,6 +2443,9 @@ LRESULT DesktopCanvasWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noexc
             }
 
             case WM_RBUTTONUP: {
+                if (renaming_deck_idx_.has_value()) {
+                    FinishInlineDeckRename(true);
+                }
                 const core::DipPoint pt = core::ToDip(
                     core::PxPoint{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)},
                     surface_.DpiScale());
@@ -1972,8 +2483,23 @@ LRESULT DesktopCanvasWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noexc
                 return 0;
             }
 
+            case WM_CLOSE:
+                DestroyWindow(hwnd_);
+                return 0;
+
+            case WM_QUERYENDSESSION:
+                return TRUE;
+
+            case WM_ENDSESSION:
+                if (wp != FALSE) {
+                    platform::DesktopHost::RestoreNativeIconsFailSafe();
+                    platform::SystemControls::RestoreNativeTaskbarFailSafe();
+                }
+                return 0;
+
             case WM_DESTROY:
                 platform::DesktopHost::RestoreNativeIconsFailSafe();
+                platform::SystemControls::RestoreNativeTaskbarFailSafe();
                 PostQuitMessage(0);
                 return 0;
         }

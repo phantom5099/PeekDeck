@@ -41,6 +41,18 @@ struct DockIconSlot {
     DipRect rect_dip{};
 };
 
+struct DockThumbnailCardSlot {
+    DipRect card_rect{};
+    DipRect close_rect{};
+    DipRect thumb_box_rect{};
+    DipRect fitted_thumb_rect{};
+};
+
+struct DockThumbnailStripLayout {
+    DipSize strip_size_dip{};
+    std::vector<DockThumbnailCardSlot> cards;
+};
+
 class DockLayoutMath {
 public:
     // Computes smooth macOS Tahoe-inspired Gaussian magnetic magnification along horizontal dock icons.
@@ -54,6 +66,12 @@ public:
         float pointer_x_dip,
         float max_scale = 1.24f,
         float sigma_dip = 74.0f) noexcept;
+
+    // Computes Windows 11 TaskListThumbnailWnd-style horizontal multi-window thumbnail strip
+    // with uniform height, proportional aspect-ratio widths, screen-edge compression, and fitted rects.
+    [[nodiscard]] static DockThumbnailStripLayout ComputeThumbnailStripLayout(
+        const std::vector<PxSize>& source_sizes,
+        float max_strip_width_dip) noexcept;
 };
 
 } // namespace peek::core

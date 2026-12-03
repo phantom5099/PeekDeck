@@ -246,6 +246,19 @@ void TestShellModels() {
     EXPECT_TRUE(slots[2].scale > slots[1].scale);
     EXPECT_TRUE(slots[1].scale > slots[0].scale);
     EXPECT_TRUE(slots[2].lift_y_dip > slots[0].lift_y_dip);
+
+    // 4. Multi-window thumbnail strip: proportional aspect-ratio widths + overflow compression
+    const auto strip2 = DockLayoutMath::ComputeThumbnailStripLayout({{1920, 1080}, {900, 900}}, 1400.0f);
+    EXPECT_TRUE(strip2.cards.size() == 2);
+    // Wide 16:9 window gets wider card than square 1:1 window (matching Windows 11 TaskListThumbnailWnd!)
+    EXPECT_TRUE(strip2.cards[0].card_rect.width > strip2.cards[1].card_rect.width + 40.0f);
+    EXPECT_TRUE(strip2.cards[1].card_rect.x > strip2.cards[0].card_rect.Right());
+
+    const auto strip_crowded = DockLayoutMath::ComputeThumbnailStripLayout(
+        {{1920, 1080}, {1920, 1080}, {1920, 1080}, {1920, 1080}, {1920, 1080}, {1920, 1080}},
+        900.0f);
+    EXPECT_TRUE(strip_crowded.cards.size() == 6);
+    EXPECT_TRUE(strip_crowded.strip_size_dip.width <= 900.0f + 1.0f);
 }
 
 } // namespace

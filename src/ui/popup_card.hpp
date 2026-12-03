@@ -55,6 +55,7 @@ public:
     [[nodiscard]] core::Status Render();
 
     [[nodiscard]] bool IsVisible() const noexcept { return visible_; }
+    [[nodiscard]] bool IsClosing() const noexcept { return closing_; }
     [[nodiscard]] bool IsAnimating() const noexcept { return !scale_spring_.IsSettled() || !opacity_spring_.IsSettled(); }
     [[nodiscard]] std::size_t ActiveDeckIndex() const noexcept { return active_deck_index_; }
     [[nodiscard]] HWND Hwnd() const noexcept { return hwnd_; }

@@ -15,6 +15,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <tlhelp32.h>
+#include <uiautomation.h>
 #include <wbemidl.h>
 #include <wlanapi.h>
 
@@ -29,14 +31,117 @@
 #include <cmath>
 #include <filesystem>
 #include <format>
+#include <fstream>
+#include <unordered_map>
 
 namespace peek::platform {
 
 namespace {
 
 std::atomic<bool> g_taskbar_hidden_by_peek{false};
+std::atomic<bool> g_taskbar_woken_for_overflow{false};
+std::atomic<bool> g_taskbar_alpha_cloaked{false};
+std::atomic<LONG_PTR> g_saved_tray_exstyle{0};
+std::atomic<int> g_overflow_closed_grace_ticks{0};
+std::atomic<bool> g_saved_abm_state_valid{false};
+std::atomic<UINT> g_saved_abm_state{0};
 std::atomic<bool> g_saved_work_area_valid{false};
 RECT g_saved_work_area{};
+
+std::filesystem::path GetTaskbarBackupPath() {
+    PWSTR raw = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw)) && raw != nullptr) {
+        UniqueCoTaskMem<wchar_t> guard(raw);
+        std::filesystem::path dir = std::filesystem::path(raw) / L"PeekDeck";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        return dir / L"taskbar_autohide.bak";
+    }
+    return L"taskbar_autohide.bak";
+}
+
+void ApplyTaskbarAutoHideState(bool enable) noexcept {
+    APPBARDATA abd{};
+    abd.cbSize = sizeof(APPBARDATA);
+    const UINT cur = static_cast<UINT>(SHAppBarMessage(ABM_GETSTATE, &abd));
+    const std::filesystem::path bak = GetTaskbarBackupPath();
+
+    if (enable) {
+        if (!g_saved_abm_state_valid.load(std::memory_order_relaxed)) {
+            UINT true_orig = cur;
+            std::error_code ec;
+            if (std::filesystem::exists(bak, ec)) {
+                // Recover true pre-PeekDeck state across hard kills / power loss!
+                std::ifstream in(bak, std::ios::in);
+                UINT persisted = 0;
+                if (in >> persisted) {
+                    true_orig = persisted;
+                }
+            } else {
+                std::ofstream out(bak, std::ios::out | std::ios::trunc);
+                if (out) {
+                    out << cur;
+                }
+            }
+            g_saved_abm_state.store(true_orig, std::memory_order_relaxed);
+            g_saved_abm_state_valid.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    const UINT next = enable
+        ? (cur | static_cast<UINT>(ABS_AUTOHIDE))
+        : (g_saved_abm_state_valid.load(std::memory_order_relaxed)
+               ? g_saved_abm_state.load(std::memory_order_relaxed)
+               : (cur & ~static_cast<UINT>(ABS_AUTOHIDE)));
+
+    if (next != cur) {
+        abd.lParam = static_cast<LPARAM>(next);
+        (void)SHAppBarMessage(ABM_SETSTATE, &abd);
+    }
+
+    if (!enable) {
+        std::error_code ec;
+        std::filesystem::remove(bak, ec);
+        g_saved_abm_state_valid.store(false, std::memory_order_relaxed);
+    }
+}
+
+void CloakTaskbarInvisible(HWND tray) noexcept {
+    if (tray == nullptr || !IsWindow(tray)) return;
+    if (!g_taskbar_alpha_cloaked.exchange(true, std::memory_order_relaxed)) {
+        const LONG_PTR orig = GetWindowLongPtrW(tray, GWL_EXSTYLE);
+        g_saved_tray_exstyle.store(orig, std::memory_order_relaxed);
+        SetWindowLongPtrW(tray, GWL_EXSTYLE, orig | WS_EX_LAYERED | WS_EX_TRANSPARENT);
+    }
+    SetLayeredWindowAttributes(tray, 0, 0, LWA_ALPHA);
+}
+
+void HealAndUncloakTaskbar(HWND tray) noexcept {
+    if (tray == nullptr || !IsWindow(tray)) return;
+    LONG_PTR target_ex = GetWindowLongPtrW(tray, GWL_EXSTYLE) & ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
+    if (g_taskbar_alpha_cloaked.exchange(false, std::memory_order_relaxed)) {
+        target_ex = g_saved_tray_exstyle.load(std::memory_order_relaxed) & ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
+    }
+    // MSDN requirement: after SetLayeredWindowAttributes(LWA_ALPHA), WS_EX_LAYERED must be
+    // cleared and re-applied so Windows 11's DirectComposition XAML taskbar renders again!
+    SetWindowLongPtrW(tray, GWL_EXSTYLE, target_ex & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
+    if ((target_ex & WS_EX_LAYERED) != 0) {
+        SetWindowLongPtrW(tray, GWL_EXSTYLE, target_ex);
+    }
+    SetWindowPos(
+        tray,
+        HWND_TOPMOST,
+        0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    RedrawWindow(tray, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+}
+
+void UncloakTaskbar(HWND tray) noexcept {
+    if (!g_taskbar_alpha_cloaked.load(std::memory_order_relaxed)) {
+        return;
+    }
+    HealAndUncloakTaskbar(tray);
+}
 
 std::uint64_t FileTimeToU64(FILETIME ft) noexcept {
     ULARGE_INTEGER u{};
@@ -542,11 +647,19 @@ void SystemControls::SetNativeTaskbarHidden(bool hidden) noexcept {
                 g_saved_work_area_valid.store(true, std::memory_order_relaxed);
             }
         }
+
+        // Step 1: Turn ON Windows 11's NATIVE AppBar auto-hide (ABS_AUTOHIDE) FIRST!
+        // This causes explorer.exe ITSELF to release the 48 DIP taskbar reservation across ALL
+        // monitors AND automatically stretches every existing & future maximized window (Chrome,
+        // Electron, VS Code, Explorer) all the way to the bottom edge with ZERO blank strip!
+        ApplyTaskbarAutoHideState(true);
+        Sleep(80);
+
+        // Step 2: Hide Shell_TrayWnd so touching the bottom edge NEVER pops up the native taskbar,
+        // and expand SPI_SETWORKAREA to reclaim even the 1-2px auto-hide border.
         if (tray != nullptr) ShowWindow(tray, SW_HIDE);
         if (sec_tray != nullptr) ShowWindow(sec_tray, SW_HIDE);
 
-        // CRITICAL on Windows 11: pass flags = 0 (NOT SPIF_SENDCHANGE) so Shell_TrayWnd does NOT
-        // immediately intercept WM_SETTINGCHANGE and revert rcWork back to bottom - 48 DIP!
         (void)SystemParametersInfoW(SPI_SETWORKAREA, 0, &full_rc, 0);
         ExpandAlreadyMaximizedWindowsToFullScreen(full_rc);
         g_taskbar_hidden_by_peek.store(true, std::memory_order_relaxed);
@@ -555,8 +668,223 @@ void SystemControls::SetNativeTaskbarHidden(bool hidden) noexcept {
     }
 }
 
+HWND FindVisibleNativeOverflowWindow() noexcept {
+    if (HWND h = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+        h != nullptr && IsWindowVisible(h)) {
+        return h;
+    }
+    if (HWND h = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
+        h != nullptr && IsWindowVisible(h)) {
+        return h;
+    }
+    return nullptr;
+}
+
+bool InvokeElementAction(IUIAutomationElement* elem) noexcept {
+    if (elem == nullptr) return false;
+
+    ComPtr<IUnknown> raw;
+    if (SUCCEEDED(elem->GetCurrentPattern(UIA_InvokePatternId, &raw)) && raw) {
+        ComPtr<IUIAutomationInvokePattern> invoke;
+        if (SUCCEEDED(raw.As(&invoke)) && invoke && SUCCEEDED(invoke->Invoke())) {
+            return true;
+        }
+    }
+    raw.Reset();
+    if (SUCCEEDED(elem->GetCurrentPattern(UIA_TogglePatternId, &raw)) && raw) {
+        ComPtr<IUIAutomationTogglePattern> toggle;
+        if (SUCCEEDED(raw.As(&toggle)) && toggle && SUCCEEDED(toggle->Toggle())) {
+            return true;
+        }
+    }
+    raw.Reset();
+    if (SUCCEEDED(elem->GetCurrentPattern(UIA_ExpandCollapsePatternId, &raw)) && raw) {
+        ComPtr<IUIAutomationExpandCollapsePattern> exp;
+        if (SUCCEEDED(raw.As(&exp)) && exp && SUCCEEDED(exp->Expand())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool InvokeWin11TrayChevronViaUIA(HWND tray_hwnd) noexcept {
+    if (tray_hwnd == nullptr || !IsWindow(tray_hwnd)) return false;
+
+    ComPtr<IUIAutomation> uia;
+    if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia))) || !uia) {
+        return false;
+    }
+    ComPtr<IUIAutomationElement> root;
+    if (FAILED(uia->ElementFromHandle(tray_hwnd, &root)) || !root) {
+        return false;
+    }
+
+    auto find_by_prop = [&](PROPERTYID prop_id, const wchar_t* value) -> ComPtr<IUIAutomationElement> {
+        VARIANT v{};
+        VariantInit(&v);
+        v.vt = VT_BSTR;
+        v.bstrVal = SysAllocString(value);
+        ComPtr<IUIAutomationCondition> cond;
+        ComPtr<IUIAutomationElement> found;
+        if (v.bstrVal != nullptr && SUCCEEDED(uia->CreatePropertyCondition(prop_id, v, &cond)) && cond) {
+            (void)root->FindFirst(TreeScope_Descendants, cond.Get(), &found);
+        }
+        VariantClear(&v);
+        return found;
+    };
+
+    // 1. Windows 11 22H2-25H2 XAML taskbar hidden-icons chevron
+    if (auto btn = find_by_prop(UIA_AutomationIdPropertyId, L"SystemTray.ShowHiddenIconsButton"); btn) {
+        if (InvokeElementAction(btn.Get())) return true;
+    }
+    // 2. Alternate Win11 XAML class name
+    if (auto btn = find_by_prop(UIA_ClassNamePropertyId, L"SystemTray.ChevronIconView"); btn) {
+        if (InvokeElementAction(btn.Get())) return true;
+    }
+    // 3. Localized button name search inside Shell_TrayWnd (CN / EN)
+    VARIANT v_btn{};
+    VariantInit(&v_btn);
+    v_btn.vt = VT_I4;
+    v_btn.lVal = UIA_ButtonControlTypeId;
+    ComPtr<IUIAutomationCondition> btn_cond;
+    ComPtr<IUIAutomationElementArray> buttons;
+    if (SUCCEEDED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, v_btn, &btn_cond)) && btn_cond &&
+        SUCCEEDED(root->FindAll(TreeScope_Descendants, btn_cond.Get(), &buttons)) && buttons) {
+        int count = 0;
+        (void)buttons->get_Length(&count);
+        for (int i = 0; i < count; ++i) {
+            ComPtr<IUIAutomationElement> el;
+            if (FAILED(buttons->GetElement(i, &el)) || !el) continue;
+            BSTR bname = nullptr;
+            if (SUCCEEDED(el->get_CurrentName(&bname)) && bname != nullptr) {
+                std::wstring nm(bname);
+                SysFreeString(bname);
+                if (nm.find(L"隐藏的图标") != std::wstring::npos ||
+                    nm.find(L"hidden icons") != std::wstring::npos ||
+                    nm.find(L"Hidden Icons") != std::wstring::npos ||
+                    nm.find(L"Notification Chevron") != std::wstring::npos) {
+                    if (InvokeElementAction(el.Get())) {
+                        VariantClear(&v_btn);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    VariantClear(&v_btn);
+    return false;
+}
+
+bool IsSystemOrNonTrayExe(const std::wstring& exe_path_lower) noexcept {
+    if (exe_path_lower.empty()) return true;
+    if (exe_path_lower.find(L"\\windows\\system32\\") != std::wstring::npos ||
+        exe_path_lower.find(L"\\windows\\syswow64\\") != std::wstring::npos ||
+        exe_path_lower.find(L"\\windows\\systemapps\\") != std::wstring::npos ||
+        exe_path_lower.find(L"\\windows\\immersivecontrolpanel\\") != std::wstring::npos) {
+        return true;
+    }
+    static constexpr const wchar_t* kSkipNames[] = {
+        L"\\explorer.exe",
+        L"\\peekdeck.exe",
+        L"\\textinputhost.exe",
+        L"\\searchhost.exe",
+        L"\\shellexperiencehost.exe",
+        L"\\startmenuexperiencehost.exe",
+        L"\\applicationframehost.exe",
+        L"\\runtimebroker.exe",
+        L"\\widgets.exe",
+        L"\\widgetservice.exe",
+        L"\\lockapp.exe",
+        L"\\ctfmon.exe",
+        L"\\conhost.exe",
+        L"\\dllhost.exe",
+        L"\\backgroundtaskhost.exe",
+        L"\\msedgewebview2.exe",
+        L"\\crashpad_handler.exe",
+        L"\\wechatappex.exe",
+        L"\\wechatplayer.exe",
+        L"\\wechatbrowser.exe",
+        L"\\qqsclauncher.exe",
+        L"\\elevation_service.exe",
+        L"\\nvcontainer.exe",
+        L"\\nvdisplay.container.exe",
+        L"\\rtkauduservice64.exe",
+        L"\\igfxem.exe",
+        L"\\igfxtray.exe",
+        L"\\phoneexperiencehost.exe",
+    };
+    for (const wchar_t* s : kSkipNames) {
+        if (exe_path_lower.ends_with(s)) return true;
+    }
+    return false;
+}
+
+std::wstring QueryExeFriendlyName(const std::wstring& exe_path) {
+    DWORD dummy = 0;
+    const DWORD size = GetFileVersionInfoSizeW(exe_path.c_str(), &dummy);
+    if (size == 0) return {};
+
+    std::vector<std::byte> buf(size);
+    if (!GetFileVersionInfoW(exe_path.c_str(), 0, size, buf.data())) {
+        return {};
+    }
+
+    struct LangCodePage {
+        WORD lang;
+        WORD code_page;
+    };
+    LangCodePage* trans = nullptr;
+    UINT trans_len = 0;
+    if (!VerQueryValueW(buf.data(), L"\\VarFileInfo\\Translation", reinterpret_cast<LPVOID*>(&trans), &trans_len) ||
+        trans == nullptr || trans_len < sizeof(LangCodePage)) {
+        return {};
+    }
+
+    const std::wstring prefix = std::format(L"\\StringFileInfo\\{:04x}{:04x}\\", trans[0].lang, trans[0].code_page);
+    for (const wchar_t* key : {L"ProductName", L"FileDescription"}) {
+        const std::wstring query = prefix + key;
+        wchar_t* val = nullptr;
+        UINT val_len = 0;
+        if (VerQueryValueW(buf.data(), query.c_str(), reinterpret_cast<LPVOID*>(&val), &val_len) &&
+            val != nullptr && val_len > 1) {
+            std::wstring s(val);
+            while (!s.empty() && (s.back() == L' ' || s.back() == L'\t' || s.back() == L'\r' || s.back() == L'\n')) {
+                s.pop_back();
+            }
+            if (!s.empty() && s.size() <= 40) {
+                return s;
+            }
+        }
+    }
+    return {};
+}
+
+std::wstring LowerWide(std::wstring_view s) {
+    std::wstring out(s);
+    for (wchar_t& c : out) {
+        if (c >= L'A' && c <= L'Z') {
+            c = static_cast<wchar_t>(c - L'A' + L'a');
+        }
+    }
+    return out;
+}
+
+std::wstring QueryProcessExePath(DWORD pid) {
+    UniqueHandle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (!proc) return {};
+    wchar_t buf[MAX_PATH * 2]{};
+    DWORD len = static_cast<DWORD>(std::size(buf));
+    if (QueryFullProcessImageNameW(proc.get(), 0, buf, &len) && len > 0) {
+        return std::wstring(buf, len);
+    }
+    return {};
+}
+
 void SystemControls::MaintainHiddenTaskbarWorkArea() noexcept {
     if (!g_taskbar_hidden_by_peek.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (g_taskbar_woken_for_overflow.load(std::memory_order_relaxed) || IsNativeTrayOverflowOpen()) {
         return;
     }
     if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr); tray != nullptr && IsWindowVisible(tray)) {
@@ -570,9 +898,286 @@ void SystemControls::MaintainHiddenTaskbarWorkArea() noexcept {
     RECT full_rc{mon.x, mon.y, mon.x + mon.width, mon.y + mon.height};
     RECT cur_rc{};
     if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &cur_rc, 0) && cur_rc.bottom < full_rc.bottom) {
+        if (cur_rc.bottom < full_rc.bottom - 8) {
+            ApplyTaskbarAutoHideState(true);
+        }
         (void)SystemParametersInfoW(SPI_SETWORKAREA, 0, &full_rc, 0);
         ExpandAlreadyMaximizedWindowsToFullScreen(full_rc);
     }
+}
+
+void SystemControls::SyncHiddenTaskbarAfterOverflow() noexcept {
+    if (!g_taskbar_woken_for_overflow.load(std::memory_order_relaxed)) {
+        return;
+    }
+    // Keep Shell_TrayWnd awake while either the native overflow panel OR a tray app's right-click menu is open.
+    if (IsNativeTrayOverflowOpen()) {
+        g_overflow_closed_grace_ticks.store(0, std::memory_order_relaxed);
+        return;
+    }
+    if (HWND fg = GetForegroundWindow(); fg != nullptr) {
+        wchar_t cls[64]{};
+        if (GetClassNameW(fg, cls, static_cast<int>(std::size(cls))) > 0) {
+            if (wcscmp(cls, L"#32768") == 0 ||
+                wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+                wcsstr(cls, L"Menu") != nullptr) {
+                g_overflow_closed_grace_ticks.store(0, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+    const int ticks = g_overflow_closed_grace_ticks.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (ticks < 4) { // ~320ms grace after closing overflow / clicking a tray app
+        return;
+    }
+    g_taskbar_woken_for_overflow.store(false, std::memory_order_relaxed);
+    g_overflow_closed_grace_ticks.store(0, std::memory_order_relaxed);
+    if (g_taskbar_hidden_by_peek.load(std::memory_order_relaxed)) {
+        if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr); tray != nullptr) {
+            ShowWindow(tray, SW_HIDE);
+            UncloakTaskbar(tray);
+        }
+        if (HWND sec = FindWindowW(L"Shell_SecondaryTrayWnd", nullptr); sec != nullptr) {
+            ShowWindow(sec, SW_HIDE);
+        }
+        const core::PxRect mon = DesktopHost::GetPrimaryMonitorRectPx();
+        RECT full_rc{mon.x, mon.y, mon.x + mon.width, mon.y + mon.height};
+        (void)SystemParametersInfoW(SPI_SETWORKAREA, 0, &full_rc, 0);
+    } else if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr); tray != nullptr) {
+        UncloakTaskbar(tray);
+    }
+}
+
+bool SystemControls::IsNativeTrayOverflowOpen() noexcept {
+    return FindVisibleNativeOverflowWindow() != nullptr;
+}
+
+bool SystemControls::ToggleNativeTrayOverflow() noexcept {
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (tray == nullptr) {
+        return false;
+    }
+
+    // If native overflow is already open, close it cleanly and re-hide Shell_TrayWnd!
+    if (HWND open_ov = FindVisibleNativeOverflowWindow(); open_ov != nullptr) {
+        if (!InvokeWin11TrayChevronViaUIA(tray)) {
+            PostMessageW(open_ov, WM_KEYDOWN, VK_ESCAPE, 0);
+            PostMessageW(open_ov, WM_KEYUP, VK_ESCAPE, 0);
+        }
+        g_overflow_closed_grace_ticks.store(4, std::memory_order_relaxed);
+        SyncHiddenTaskbarAfterOverflow();
+        return true;
+    }
+
+    // Cloak Shell_TrayWnd to alpha=0 + WS_EX_TRANSPARENT BEFORE waking it, so Windows 11 spawns
+    // the 100% genuine native TopLevelWindowForOverflowXamlIsland (real 16px icons + real WeChat/QQ
+    // right-click menus!) with ZERO visible native bottom taskbar!
+    const bool was_hidden = g_taskbar_hidden_by_peek.load(std::memory_order_relaxed);
+    if (was_hidden) {
+        CloakTaskbarInvisible(tray);
+        g_taskbar_woken_for_overflow.store(true, std::memory_order_relaxed);
+        g_overflow_closed_grace_ticks.store(0, std::memory_order_relaxed);
+        ShowWindow(tray, SW_SHOWNA);
+        Sleep(35);
+    }
+
+    bool invoked = InvokeWin11TrayChevronViaUIA(tray);
+    if (!invoked) {
+        SendWinChord('B');
+        Sleep(85);
+        INPUT sp[2]{};
+        sp[0].type = INPUT_KEYBOARD;
+        sp[0].ki.wVk = VK_SPACE;
+        sp[1].type = INPUT_KEYBOARD;
+        sp[1].ki.wVk = VK_SPACE;
+        sp[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(2, sp, sizeof(INPUT));
+    }
+
+    for (int i = 0; i < 9; ++i) {
+        Sleep(20);
+        if (HWND ov = FindVisibleNativeOverflowWindow(); ov != nullptr) {
+            SetWindowPos(ov, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetForegroundWindow(ov);
+            return true;
+        }
+    }
+
+    // Overflow did not appear (e.g., user has zero icons in overflow) -> clean up immediately
+    if (was_hidden) {
+        g_taskbar_woken_for_overflow.store(false, std::memory_order_relaxed);
+        ShowWindow(tray, SW_HIDE);
+        UncloakTaskbar(tray);
+        const core::PxRect mon = DesktopHost::GetPrimaryMonitorRectPx();
+        RECT full_rc{mon.x, mon.y, mon.x + mon.width, mon.y + mon.height};
+        (void)SystemParametersInfoW(SPI_SETWORKAREA, 0, &full_rc, 0);
+    }
+    return false;
+}
+
+std::vector<BackgroundTrayApp> SystemControls::QueryBackgroundTrayApps() {
+    struct ProcInfo {
+        DWORD pid{0};
+        HWND best_hwnd{nullptr};
+        std::wstring exe_path;
+        std::wstring title;
+        bool has_visible_window{false};
+    };
+
+    struct EnumCtx {
+        DWORD self_pid;
+        std::unordered_map<std::wstring, ProcInfo> by_exe;
+    } ctx{GetCurrentProcessId(), {}};
+
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<EnumCtx*>(lp);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid == 0 || pid == c->self_pid) return TRUE;
+
+            const std::wstring exe = QueryProcessExePath(pid);
+            const std::wstring key = LowerWide(exe);
+            if (IsSystemOrNonTrayExe(key)) return TRUE;
+
+            const bool vis = IsWindowVisible(hwnd) != FALSE && !IsIconic(hwnd);
+            const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            const bool is_tool = (ex & WS_EX_TOOLWINDOW) != 0;
+            const bool has_owner = GetWindow(hwnd, GW_OWNER) != nullptr;
+            const bool substantial_vis = vis && !is_tool && !has_owner;
+
+            wchar_t title_buf[256]{};
+            const int tlen = GetWindowTextW(hwnd, title_buf, static_cast<int>(std::size(title_buf)));
+            std::wstring title = tlen > 0 ? std::wstring(title_buf, static_cast<std::size_t>(tlen)) : L"";
+
+            auto& info = c->by_exe[key];
+            if (info.pid == 0) {
+                info.pid = pid;
+                info.exe_path = exe;
+            }
+            if (substantial_vis) {
+                info.has_visible_window = true;
+                if (info.best_hwnd == nullptr || !title.empty()) {
+                    info.best_hwnd = hwnd;
+                    if (!title.empty()) info.title = title;
+                }
+            } else if (!info.has_visible_window) {
+                if (info.best_hwnd == nullptr || (!title.empty() && info.title.empty())) {
+                    info.best_hwnd = hwnd;
+                    if (!title.empty()) info.title = title;
+                }
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+
+    std::vector<BackgroundTrayApp> out;
+    out.reserve(ctx.by_exe.size());
+    for (auto& [key, info] : ctx.by_exe) {
+        BackgroundTrayApp app{};
+        app.pid = info.pid;
+        app.hwnd = info.best_hwnd;
+        app.exe_path_utf8 = WideToUtf8(info.exe_path);
+        app.is_background_only = !info.has_visible_window;
+
+        std::wstring friendly = QueryExeFriendlyName(info.exe_path);
+        std::wstring stem = std::filesystem::path(info.exe_path).stem().wstring();
+        app.name_utf8 = WideToUtf8(!friendly.empty() ? friendly : (!stem.empty() ? stem : info.title));
+        out.push_back(std::move(app));
+    }
+
+    // Sort background-only (tray-resident) apps first, then alphabetically
+    std::sort(out.begin(), out.end(), [](const BackgroundTrayApp& a, const BackgroundTrayApp& b) {
+        if (a.is_background_only != b.is_background_only) {
+            return a.is_background_only > b.is_background_only;
+        }
+        return a.name_utf8 < b.name_utf8;
+    });
+    if (out.size() > 16) {
+        out.resize(16);
+    }
+    return out;
+}
+
+void SystemControls::WakeBackgroundApp(const BackgroundTrayApp& app) noexcept {
+    // 1. If it already has a visible or minimized main window, restore & activate it directly
+    if (app.hwnd != nullptr && IsWindow(app.hwnd) && !app.is_background_only) {
+        if (IsIconic(app.hwnd)) {
+            ShowWindow(app.hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(app.hwnd, SW_SHOW);
+        }
+        SetForegroundWindow(app.hwnd);
+        return;
+    }
+    // 2. For tray-resident single-instance apps (WeChat, QQ, Clash, Steam, etc.), re-executing their
+    //    .exe triggers their built-in single-instance IPC to pop their main window cleanly!
+    if (!app.exe_path_utf8.empty()) {
+        const std::wstring wexe = Utf8ToWide(app.exe_path_utf8);
+        ShellExecuteW(nullptr, L"open", wexe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    if (app.hwnd != nullptr && IsWindow(app.hwnd)) {
+        ShowWindow(app.hwnd, SW_SHOW);
+        ShowWindow(app.hwnd, SW_RESTORE);
+        SetForegroundWindow(app.hwnd);
+    }
+}
+
+void SystemControls::CloseBackgroundApp(const BackgroundTrayApp& app, bool force_terminate) noexcept {
+    if (app.pid == 0 && app.exe_path_utf8.empty()) return;
+    const std::wstring target_exe_lower = LowerWide(Utf8ToWide(app.exe_path_utf8));
+
+    if (!force_terminate) {
+        // First try graceful WM_CLOSE to all windows owned by this process / exe
+        struct CloseCtx {
+            DWORD pid;
+            std::wstring exe_lower;
+        } ctx{app.pid, target_exe_lower};
+        EnumWindows(
+            [](HWND hwnd, LPARAM lp) -> BOOL {
+                const auto* c = reinterpret_cast<const CloseCtx*>(lp);
+                DWORD pid = 0;
+                GetWindowThreadProcessId(hwnd, &pid);
+                if (pid == c->pid || (!c->exe_lower.empty() && LowerWide(QueryProcessExePath(pid)) == c->exe_lower)) {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&ctx));
+        return;
+    }
+
+    // Force exit: cleanly terminate all processes sharing this app's exact executable (e.g. WeChat/QQ)
+    if (!target_exe_lower.empty()) {
+        UniqueHandle snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+        if (snap && snap.get() != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe{};
+            pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap.get(), &pe)) {
+                do {
+                    if (pe.th32ProcessID == GetCurrentProcessId()) continue;
+                    if (LowerWide(QueryProcessExePath(pe.th32ProcessID)) == target_exe_lower) {
+                        UniqueHandle proc(OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID));
+                        if (proc) {
+                            TerminateProcess(proc.get(), 0);
+                        }
+                    }
+                } while (Process32NextW(snap.get(), &pe));
+            }
+            return;
+        }
+    }
+    if (app.pid != 0) {
+        UniqueHandle proc(OpenProcess(PROCESS_TERMINATE, FALSE, app.pid));
+        if (proc) {
+            TerminateProcess(proc.get(), 0);
+        }
+    }
+}
+
+void SystemControls::OpenTaskbarSettings() noexcept {
+    ShellExecuteW(nullptr, L"open", L"ms-settings:taskbar", nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 bool SystemControls::IsNativeTaskbarHidden() noexcept {
@@ -580,16 +1185,38 @@ bool SystemControls::IsNativeTaskbarHidden() noexcept {
 }
 
 void SystemControls::RestoreNativeTaskbarFailSafe() noexcept {
-    if (g_taskbar_hidden_by_peek.exchange(false, std::memory_order_relaxed)) {
-        if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr); tray != nullptr) {
-            ShowWindow(tray, SW_SHOWNA);
+    g_taskbar_woken_for_overflow.store(false, std::memory_order_relaxed);
+    const bool was_hidden = g_taskbar_hidden_by_peek.exchange(false, std::memory_order_relaxed);
+
+    // Always restore AppBar fixed state first if we saved one (or if backup exists)
+    if (was_hidden || g_saved_abm_state_valid.load(std::memory_order_relaxed)) {
+        ApplyTaskbarAutoHideState(false);
+    }
+
+    if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr); tray != nullptr) {
+        HealAndUncloakTaskbar(tray);
+        if (was_hidden) {
+            ShowWindow(tray, SW_SHOW);
+            SetWindowPos(
+                tray,
+                HWND_TOPMOST,
+                0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            RedrawWindow(tray, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
         }
+    }
+    if (was_hidden) {
         if (HWND sec = FindWindowW(L"Shell_SecondaryTrayWnd", nullptr); sec != nullptr) {
-            ShowWindow(sec, SW_SHOWNA);
+            ShowWindow(sec, SW_SHOW);
         }
         if (g_saved_work_area_valid.load(std::memory_order_relaxed)) {
-            RECT restore_rc = g_saved_work_area;
-            (void)SystemParametersInfoW(SPI_SETWORKAREA, 0, &restore_rc, SPIF_SENDCHANGE);
+            const core::PxRect mon = DesktopHost::GetPrimaryMonitorRectPx();
+            RECT cur_rc{};
+            if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &cur_rc, 0) &&
+                cur_rc.bottom >= mon.y + mon.height - 4) {
+                RECT restore_rc = g_saved_work_area;
+                (void)SystemParametersInfoW(SPI_SETWORKAREA, 0, &restore_rc, SPIF_SENDCHANGE);
+            }
         }
     }
 }
@@ -613,6 +1240,16 @@ void SystemControls::OpenNativeWifiFlyout() noexcept {
 }
 void SystemControls::OpenNativeQuickSettings() noexcept { SendWinChord('A'); }
 void SystemControls::OpenNativeNotifications() noexcept { SendWinChord('N'); }
+void SystemControls::OpenNativeStartMenu() noexcept {
+    INPUT inputs[2]{};
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = VK_LWIN;
+    inputs[1].type = INPUT_KEYBOARD;
+    inputs[1].ki.wVk = VK_LWIN;
+    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, inputs, sizeof(INPUT));
+}
+void SystemControls::OpenNativePowerUserMenu() noexcept { SendWinChord('X'); }
 
 std::vector<core::DockPinnedApp> SystemControls::DiscoverWindowsPinnedTaskbarApps() {
     std::vector<core::DockPinnedApp> out;

@@ -128,6 +128,9 @@ private:
     MenuPanel main_panel_;
     MenuPanel sub_panel_;
     std::optional<std::size_t> open_submenu_row_;
+    std::uint64_t open_tick_ms_{0};
+    HWND initial_fg_hwnd_{nullptr};
+    bool prev_mouse_down_{false};
 
     CommandCallback on_command_;
     std::function<void()> on_closed_;

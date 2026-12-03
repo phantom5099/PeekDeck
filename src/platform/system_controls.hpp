@@ -39,6 +39,14 @@ struct MediaSessionSnapshot {
     std::string artist_utf8;
 };
 
+struct BackgroundTrayApp {
+    DWORD pid{0};
+    HWND hwnd{nullptr};
+    std::string name_utf8;
+    std::string exe_path_utf8;
+    bool is_background_only{false}; // true when app is minimized/hidden to tray with no visible window
+};
+
 class SystemControls {
 public:
     static SystemTelemetrySnapshot QueryTelemetry() noexcept;
@@ -57,8 +65,17 @@ public:
     // Safe native Windows taskbar visibility control with guaranteed fail-safe restore.
     static void SetNativeTaskbarHidden(bool hidden) noexcept;
     static void MaintainHiddenTaskbarWorkArea() noexcept;
+    static void SyncHiddenTaskbarAfterOverflow() noexcept;
     [[nodiscard]] static bool IsNativeTaskbarHidden() noexcept;
     static void RestoreNativeTaskbarFailSafe() noexcept;
+
+    // Native Windows 11 System Tray Overflow (^) + Background Tray Apps management
+    static bool ToggleNativeTrayOverflow() noexcept;
+    [[nodiscard]] static bool IsNativeTrayOverflowOpen() noexcept;
+    [[nodiscard]] static std::vector<BackgroundTrayApp> QueryBackgroundTrayApps();
+    static void WakeBackgroundApp(const BackgroundTrayApp& app) noexcept;
+    static void CloseBackgroundApp(const BackgroundTrayApp& app, bool force_terminate = false) noexcept;
+    static void OpenTaskbarSettings() noexcept;
 
     // Native Windows system-level actions for the bottom-right T1 System Command Flyout
     static void LockScreen() noexcept;
@@ -70,6 +87,8 @@ public:
     static void OpenNativeWifiFlyout() noexcept;
     static void OpenNativeQuickSettings() noexcept;
     static void OpenNativeNotifications() noexcept;
+    static void OpenNativeStartMenu() noexcept;
+    static void OpenNativePowerUserMenu() noexcept;
 
     // Reads user's real pinned Windows taskbar apps as initial Dock favorites
     [[nodiscard]] static std::vector<core::DockPinnedApp> DiscoverWindowsPinnedTaskbarApps();

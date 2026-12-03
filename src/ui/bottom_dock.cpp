@@ -26,20 +26,37 @@ constexpr wchar_t kSysFlyoutClass[] = L"PeekDeckLiquidSysFlyoutClass";
 
 constexpr float kPadShadow = 16.0f;
 constexpr float kTopHeadroom = 32.0f;
-constexpr float kBaseIconDip = 30.0f;
+constexpr float kBaseIconDip = 28.0f;
 constexpr float kIconGapDip = 10.0f;
 constexpr float kDockCardH = 46.0f;
 constexpr float kDockRadius = 16.0f;
 constexpr float kStatusCardH = 42.0f;
 constexpr float kStatusRadius = 15.0f;
 
-constexpr float kPreviewW = 252.0f;
-constexpr float kPreviewH = 178.0f;
-constexpr float kPreviewHeaderH = 32.0f;
-
 constexpr UINT_PTR kTimerPreviewDelay = 8101;
 constexpr UINT_PTR kTimerPreviewDismiss = 8102;
 constexpr UINT_PTR kTimerFlyoutLiveTick = 8103;
+constexpr UINT_PTR kTimerLivePeekDelay = 8104;
+constexpr UINT_PTR kTimerPreviewPinnedWatch = 8105;
+
+bool AnyMouseButtonDown() noexcept {
+    return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+           (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 ||
+           (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+}
+
+core::PxSize FallbackNormalWindowSize(HWND hwnd) noexcept {
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    if (GetWindowPlacement(hwnd, &wp)) {
+        const int w = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+        const int h = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+        if (w >= 160 && h >= 90) {
+            return {w, h};
+        }
+    }
+    return {1280, 800};
+}
 
 D2D1_RECT_F ToD2D(core::DipRect r) noexcept {
     return D2D1::RectF(r.Left(), r.Top(), r.Right(), r.Bottom());
@@ -54,14 +71,18 @@ std::string LowerAscii(std::string_view sv) {
     return out;
 }
 
-std::string StemKeyFromPath(std::string_view path_utf8) {
-    if (path_utf8.empty()) return {};
-    const std::filesystem::path p(platform::Utf8ToWide(path_utf8));
-    const std::wstring stem = p.stem().wstring();
-    if (!stem.empty()) {
-        return LowerAscii(platform::WideToUtf8(stem));
+std::uint64_t QueryWindowProcessStartTime(HWND hwnd) noexcept {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) return UINT64_MAX;
+    platform::UniqueHandle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (!proc) return UINT64_MAX;
+    FILETIME create_ft{}, exit_ft{}, kernel_ft{}, user_ft{};
+    if (!GetProcessTimes(proc.get(), &create_ft, &exit_ft, &kernel_ft, &user_ft)) {
+        return UINT64_MAX;
     }
-    return core::DockPinStore::NormalizePathKey(path_utf8);
+    return (static_cast<std::uint64_t>(create_ft.dwHighDateTime) << 32U) |
+           static_cast<std::uint64_t>(create_ft.dwLowDateTime);
 }
 
 int DaysInMonth(int year, int month) noexcept {
@@ -86,13 +107,16 @@ int FirstWeekdayMondayZero(int year, int month) noexcept {
 } // namespace
 
 BottomDockBar::~BottomDockBar() {
-    preview_thumb_.Reset();
+    live_peek_.Deactivate();
+    preview_items_.clear();
     if (sys_flyout_hwnd_ != nullptr && IsWindow(sys_flyout_hwnd_)) {
         KillTimer(sys_flyout_hwnd_, kTimerFlyoutLiveTick);
         DestroyWindow(sys_flyout_hwnd_);
         sys_flyout_hwnd_ = nullptr;
     }
     if (preview_hwnd_ != nullptr && IsWindow(preview_hwnd_)) {
+        KillTimer(preview_hwnd_, kTimerLivePeekDelay);
+        KillTimer(preview_hwnd_, kTimerPreviewPinnedWatch);
         DestroyWindow(preview_hwnd_);
         preview_hwnd_ = nullptr;
     }
@@ -139,13 +163,17 @@ core::Status BottomDockBar::Create(
         return std::unexpected(platform::LastWin32Error("CreateWindowExW for BottomDockBar failed"));
     }
 
+    // Protect PeekDeck shell windows from turning translucent during DWM Aero Peek
+    platform::DwmThumbnail::SetExcludedFromPeek(dock_hwnd_, true);
+    platform::DwmThumbnail::SetExcludedFromPeek(status_hwnd_, true);
+    platform::DwmThumbnail::SetExcludedFromPeek(preview_hwnd_, true);
+    platform::DwmThumbnail::SetExcludedFromPeek(sys_flyout_hwnd_, true);
+
     PEEK_TRY(dock_surface_.Bind(*gfx_, dock_hwnd_, {420, 140}));
     PEEK_TRY(status_surface_.Bind(*gfx_, status_hwnd_, {320, 90}));
     PEEK_TRY(preview_surface_.Bind(*gfx_, preview_hwnd_, {290, 216}));
     PEEK_TRY(sys_flyout_surface_.Bind(*gfx_, sys_flyout_hwnd_, {380, 380}));
     PEEK_TRY(EnsureResources());
-
-    LoadPins();
 
     ShowWindow(dock_hwnd_, SW_HIDE);
     ShowWindow(status_hwnd_, SW_HIDE);
@@ -228,82 +256,6 @@ core::Status BottomDockBar::EnsureResources() {
     return {};
 }
 
-void BottomDockBar::LoadPins() {
-    pinned_apps_.clear();
-    const std::string p = platform::SystemControls::GetAppDataFileUtf8("dock_pins.json");
-    std::ifstream in(platform::Utf8ToWide(p).c_str(), std::ios::binary);
-    if (in) {
-        std::ostringstream ss;
-        ss << in.rdbuf();
-        pinned_apps_ = core::DockPinStore::DeserializeJson(ss.str());
-    }
-
-    if (pinned_apps_.empty()) {
-        wchar_t win_dir[MAX_PATH]{};
-        GetWindowsDirectoryW(win_dir, MAX_PATH);
-        const std::string explorer_exe = platform::WideToUtf8(std::wstring(win_dir) + L"\\explorer.exe");
-        pinned_apps_.push_back({"explorer", "文件资源管理器", explorer_exe});
-
-        for (auto& discovered : platform::SystemControls::DiscoverWindowsPinnedTaskbarApps()) {
-            const bool dup = std::any_of(pinned_apps_.begin(), pinned_apps_.end(), [&](const auto& existing) {
-                return existing.key_lower == discovered.key_lower;
-            });
-            if (!dup) {
-                pinned_apps_.push_back(std::move(discovered));
-            }
-        }
-        SavePins();
-    }
-}
-
-void BottomDockBar::SavePins() const {
-    const std::string p = platform::SystemControls::GetAppDataFileUtf8("dock_pins.json");
-    std::ofstream out(platform::Utf8ToWide(p).c_str(), std::ios::binary | std::ios::trunc);
-    if (out) {
-        out << core::DockPinStore::SerializeJson(pinned_apps_);
-    }
-}
-
-bool BottomDockBar::IsPathPinned(std::string_view path_or_key_utf8) const noexcept {
-    if (path_or_key_utf8.empty()) return false;
-    const std::string norm_path = core::DockPinStore::NormalizePathKey(path_or_key_utf8);
-    const std::string stem_key = StemKeyFromPath(path_or_key_utf8);
-    for (const auto& p : pinned_apps_) {
-        if (p.key_lower == norm_path ||
-            p.key_lower == stem_key ||
-            core::DockPinStore::NormalizePathKey(p.launch_path_utf8) == norm_path) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void BottomDockBar::PinAppOrFile(std::string_view launch_path_utf8, std::string_view label_utf8) {
-    if (launch_path_utf8.empty() || IsPathPinned(launch_path_utf8)) {
-        return;
-    }
-    const std::string stem_key = StemKeyFromPath(launch_path_utf8);
-    std::string label = label_utf8.empty() ? stem_key : std::string(label_utf8);
-    pinned_apps_.push_back({stem_key, std::move(label), std::string(launch_path_utf8)});
-    SavePins();
-    RefreshState();
-}
-
-void BottomDockBar::UnpinByKeyOrPath(std::string_view key_or_path_utf8) {
-    const std::string norm = core::DockPinStore::NormalizePathKey(key_or_path_utf8);
-    const std::string stem = StemKeyFromPath(key_or_path_utf8);
-    const auto prev_n = pinned_apps_.size();
-    std::erase_if(pinned_apps_, [&](const core::DockPinnedApp& p) {
-        return p.key_lower == norm ||
-               p.key_lower == stem ||
-               core::DockPinStore::NormalizePathKey(p.launch_path_utf8) == norm;
-    });
-    if (pinned_apps_.size() != prev_n) {
-        SavePins();
-        RefreshState();
-    }
-}
-
 platform::ComPtr<ID2D1Bitmap1> BottomDockBar::GetOrLoadIcon(
     const std::string& cache_key,
     HWND hwnd,
@@ -352,7 +304,24 @@ void BottomDockBar::SetPeekDesktopActive(bool active) noexcept {
     }
 }
 
+void BottomDockBar::SetContextMenuOpen(bool open) noexcept {
+    context_menu_open_ = open;
+    if (open) {
+        HideHoverPreview();
+    }
+}
+
+void BottomDockBar::SetFavoritesPopupOpen(bool open) noexcept {
+    if (favorites_popup_open_ == open) return;
+    favorites_popup_open_ = open;
+    if (visible_) {
+        RenderDock();
+    }
+}
+
 void BottomDockBar::UpdateAutoDodge(POINT cursor_px) {
+    platform::SystemControls::SyncHiddenTaskbarAfterOverflow();
+
     if (!enabled_ || suppressed_) {
         return;
     }
@@ -360,42 +329,109 @@ void BottomDockBar::UpdateAutoDodge(POINT cursor_px) {
     const core::PxRect mon = platform::DesktopHost::GetPrimaryMonitorRectPx();
     const float dpi = dock_surface_.DpiScale();
     const int bottom_zone_px = static_cast<int>(std::lround(58.0f * dpi));
-    const int reveal_keep_px = static_cast<int>(std::lround(96.0f * dpi));
+    const int ime_zone_px = static_cast<int>(std::lround(78.0f * dpi));
+    const int reveal_keep_px = static_cast<int>(std::lround(76.0f * dpi));
     const int mon_bottom = mon.y + mon.height;
+
+    // Immediately dodge out of the way whenever a Chinese IME candidate bar appears near the bottom!
+    if (platform::WindowTracker::IsImeCandidateOverlappingBottom(ime_zone_px, GetCurrentProcessId())) {
+        edge_dwell_ticks_ = 0;
+        undodge_clear_ticks_ = 0;
+        hide_grace_ticks_ = 0;
+        edge_revealed_ = false;
+        if (!auto_dodged_) {
+            auto_dodged_ = true;
+            UpdateVisibility();
+        }
+        return;
+    }
+
+    const bool native_overflow_open = platform::SystemControls::IsNativeTrayOverflowOpen();
+
+    // Preserve current dodge state across transient Win32 menus / null focus frames
+    const HWND fg = GetForegroundWindow();
+    if (auto_dodged_ && !native_overflow_open) {
+        if (fg == nullptr) {
+            return;
+        }
+        wchar_t fg_cls[64]{};
+        if (GetClassNameW(fg, fg_cls, static_cast<int>(std::size(fg_cls))) > 0 &&
+            wcscmp(fg_cls, L"#32768") == 0) {
+            return;
+        }
+    }
+
+    // Fullscreen game / borderless fullscreen / F11 / fullscreen video:
+    // Match native Windows taskbar behavior — stay hidden and NEVER pop up on bottom-edge hover!
+    if (!native_overflow_open &&
+        platform::WindowTracker::IsForegroundFullscreenApp(GetCurrentProcessId())) {
+        edge_dwell_ticks_ = 0;
+        undodge_clear_ticks_ = 0;
+        hide_grace_ticks_ = 0;
+        edge_revealed_ = false;
+        if (!auto_dodged_) {
+            auto_dodged_ = true;
+            UpdateVisibility();
+        }
+        return;
+    }
 
     const bool has_fullscreen_or_max = platform::WindowTracker::HasMaximizedOrBottomOverlappingWindow(
         bottom_zone_px,
         GetCurrentProcessId());
 
     if (!has_fullscreen_or_max) {
+        edge_dwell_ticks_ = 0;
+        hide_grace_ticks_ = 0;
+        if (auto_dodged_) {
+            ++undodge_clear_ticks_;
+            if (undodge_clear_ticks_ < 2) { // ~160ms stability check against transient popup flicker
+                return;
+            }
+        }
+        undodge_clear_ticks_ = 0;
         auto_dodged_ = false;
         edge_revealed_ = false;
-        hide_grace_ticks_ = 0;
         UpdateVisibility();
         return;
     }
+    undodge_clear_ticks_ = 0;
 
-    // Foreground window is maximized or fullscreen -> macOS auto-hide with instant bottom-edge reveal!
+    // Foreground window is maximized or fullscreen -> macOS auto-hide with gentle bottom-edge dwell!
+    const bool mouse_down =
+        (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+        (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
     const bool at_bottom_edge =
+        !mouse_down &&
         cursor_px.x >= mon.x && cursor_px.x <= mon.x + mon.width &&
-        cursor_px.y >= mon_bottom - 4;
+        cursor_px.y >= mon_bottom - 2;
     const bool in_dock_band =
         cursor_px.x >= mon.x && cursor_px.x <= mon.x + mon.width &&
         cursor_px.y >= mon_bottom - reveal_keep_px;
     const bool interaction_active =
-        dock_hovering_ || status_hovering_ || preview_visible_ || (flyout_mode_ != FlyoutMode::None);
+        dock_hovering_ || status_hovering_ || preview_visible_ || context_menu_open_ ||
+        favorites_popup_open_ || (flyout_mode_ != FlyoutMode::None) || native_overflow_open;
 
     if (at_bottom_edge) {
-        edge_revealed_ = true;
+        if (!edge_revealed_) {
+            ++edge_dwell_ticks_;
+            if (edge_dwell_ticks_ >= 2) { // ~160ms gentle dwell prevents accidental brush-by popups
+                edge_revealed_ = true;
+                edge_dwell_ticks_ = 0;
+            }
+        }
         hide_grace_ticks_ = 0;
-    } else if (edge_revealed_) {
-        if (in_dock_band || interaction_active) {
-            hide_grace_ticks_ = 0;
-        } else {
-            ++hide_grace_ticks_;
-            if (hide_grace_ticks_ >= 4) { // ~320ms smooth grace before auto-hiding
-                edge_revealed_ = false;
+    } else {
+        edge_dwell_ticks_ = 0;
+        if (edge_revealed_) {
+            if (in_dock_band || interaction_active) {
                 hide_grace_ticks_ = 0;
+            } else {
+                ++hide_grace_ticks_;
+                if (hide_grace_ticks_ >= 4) { // ~320ms smooth grace before auto-hiding
+                    edge_revealed_ = false;
+                    hide_grace_ticks_ = 0;
+                }
             }
         }
     }
@@ -439,43 +475,148 @@ void BottomDockBar::RefreshState() {
 
     telemetry_ = platform::SystemControls::QueryTelemetry();
 
-    entries_.clear();
-    for (const auto& pin : pinned_apps_) {
-        DockEntry de{};
-        de.key_lower = pin.key_lower;
-        de.label_utf8 = pin.label_utf8;
-        de.launch_path_utf8 = pin.launch_path_utf8;
-        de.is_pinned = true;
-        de.icon_bmp = GetOrLoadIcon("pin:" + pin.launch_path_utf8, nullptr, pin.launch_path_utf8);
-        entries_.push_back(std::move(de));
-    }
+    struct PolledGroup {
+        std::string key_lower;
+        std::string label_utf8;
+        std::string launch_path_utf8;
+        std::vector<HWND> live_hwnds;
+        HWND mru_hwnd{nullptr};
+        bool is_active{false};
+        bool matched{false};
+        std::uint64_t start_time_100ns{UINT64_MAX};
+    };
 
+    // 1. Poll live windows (returned in front-to-back Z-order, so first hit is MRU window)
+    std::vector<PolledGroup> groups;
     auto live_wins = platform::WindowTracker::EnumerateUserWindows(GetCurrentProcessId());
     for (const auto& tw : live_wins) {
         const std::string proc_key = LowerAscii(!tw.process_name_utf8.empty() ? tw.process_name_utf8 : tw.title_utf8);
+        const std::string exe_norm = core::DockPinStore::NormalizePathKey(tw.exe_path_utf8);
         bool merged = false;
-        for (auto& e : entries_) {
-            if (e.key_lower == proc_key ||
-                (!tw.exe_path_utf8.empty() && core::DockPinStore::NormalizePathKey(e.launch_path_utf8) == core::DockPinStore::NormalizePathKey(tw.exe_path_utf8))) {
-                e.hwnds.push_back(tw.hwnd);
-                if (tw.is_active) e.is_active = true;
-                if (!e.icon_bmp) {
-                    e.icon_bmp = GetOrLoadIcon("run:" + proc_key, tw.hwnd, tw.exe_path_utf8);
-                }
+        for (auto& g : groups) {
+            if (g.key_lower == proc_key ||
+                (!exe_norm.empty() && core::DockPinStore::NormalizePathKey(g.launch_path_utf8) == exe_norm)) {
+                g.live_hwnds.push_back(tw.hwnd);
+                if (tw.is_active) g.is_active = true;
                 merged = true;
                 break;
             }
         }
-        if (merged || entries_.size() >= 14) continue;
+        if (!merged) {
+            PolledGroup g{};
+            g.key_lower = proc_key;
+            g.label_utf8 = !tw.process_name_utf8.empty() ? tw.process_name_utf8 : tw.title_utf8;
+            g.launch_path_utf8 = tw.exe_path_utf8;
+            g.live_hwnds.push_back(tw.hwnd);
+            g.mru_hwnd = tw.hwnd;
+            g.is_active = tw.is_active;
+            groups.push_back(std::move(g));
+        }
+    }
 
+    // 2. Update existing Dock entries IN-PLACE so app slot positions NEVER jump on focus change!
+    std::vector<DockEntry> updated;
+    updated.reserve(std::max<std::size_t>(entries_.size(), groups.size()));
+
+    for (auto& existing : entries_) {
+        const std::string existing_exe = core::DockPinStore::NormalizePathKey(existing.launch_path_utf8);
+        PolledGroup* match = nullptr;
+        for (auto& g : groups) {
+            if (g.matched) continue;
+            if (g.key_lower == existing.key_lower ||
+                (!existing_exe.empty() && core::DockPinStore::NormalizePathKey(g.launch_path_utf8) == existing_exe)) {
+                match = &g;
+                break;
+            }
+        }
+        if (match == nullptr) {
+            continue; // App closed all windows -> remove cleanly without reordering survivors
+        }
+        match->matched = true;
+
+        // Preserve stable discovery order of existing HWNDs; append newly opened HWNDs at the end
+        std::vector<HWND> stable_hwnds;
+        stable_hwnds.reserve(match->live_hwnds.size());
+        for (HWND old_h : existing.hwnds) {
+            if (std::find(match->live_hwnds.begin(), match->live_hwnds.end(), old_h) != match->live_hwnds.end()) {
+                stable_hwnds.push_back(old_h);
+            }
+        }
+        for (HWND cur_h : match->live_hwnds) {
+            if (std::find(stable_hwnds.begin(), stable_hwnds.end(), cur_h) == stable_hwnds.end()) {
+                stable_hwnds.push_back(cur_h);
+            }
+        }
+
+        existing.hwnds = std::move(stable_hwnds);
+        existing.mru_hwnd = match->mru_hwnd;
+        existing.is_active = match->is_active;
+        if (existing.launch_path_utf8.empty() && !match->launch_path_utf8.empty()) {
+            existing.launch_path_utf8 = match->launch_path_utf8;
+        }
+        if (!existing.icon_bmp) {
+            existing.icon_bmp = GetOrLoadIcon("run:" + existing.key_lower, existing.mru_hwnd, existing.launch_path_utf8);
+        }
+        updated.push_back(std::move(existing));
+    }
+
+    // 3. Append newly discovered apps at the right end (sorted by process start time on initial populate)
+    std::vector<PolledGroup*> new_groups;
+    for (auto& g : groups) {
+        if (!g.matched) {
+            g.start_time_100ns = QueryWindowProcessStartTime(g.mru_hwnd);
+            new_groups.push_back(&g);
+        }
+    }
+    std::stable_sort(new_groups.begin(), new_groups.end(), [](const PolledGroup* a, const PolledGroup* b) {
+        if (a->start_time_100ns != b->start_time_100ns) {
+            return a->start_time_100ns < b->start_time_100ns;
+        }
+        return a->key_lower < b->key_lower;
+    });
+
+    for (PolledGroup* g : new_groups) {
+        if (updated.size() >= 14) break;
         DockEntry de{};
-        de.key_lower = proc_key;
-        de.label_utf8 = !tw.process_name_utf8.empty() ? tw.process_name_utf8 : tw.title_utf8;
-        de.launch_path_utf8 = tw.exe_path_utf8;
-        de.hwnds.push_back(tw.hwnd);
-        de.is_active = tw.is_active;
-        de.icon_bmp = GetOrLoadIcon("run:" + proc_key, tw.hwnd, tw.exe_path_utf8);
-        entries_.push_back(std::move(de));
+        de.key_lower = g->key_lower;
+        de.label_utf8 = g->label_utf8;
+        de.launch_path_utf8 = g->launch_path_utf8;
+        // Reverse initial live_hwnds so older windows precede newer windows
+        de.hwnds.assign(g->live_hwnds.rbegin(), g->live_hwnds.rend());
+        de.mru_hwnd = g->mru_hwnd;
+        de.is_active = g->is_active;
+        de.icon_bmp = GetOrLoadIcon("run:" + de.key_lower, de.mru_hwnd, de.launch_path_utf8);
+        updated.push_back(std::move(de));
+    }
+
+    entries_ = std::move(updated);
+
+    // If a preview strip is currently open and its app closed all windows, dismiss cleanly
+    if (preview_visible_ && preview_entry_idx_.has_value()) {
+        if (*preview_entry_idx_ >= entries_.size() || entries_[*preview_entry_idx_].hwnds.empty()) {
+            HideHoverPreview();
+        } else {
+            // Refresh live titles on open preview cards without disrupting Aero Peek
+            const HWND fg = GetForegroundWindow();
+            bool need_redraw = false;
+            for (auto& card : preview_items_) {
+                if (!IsWindow(card.hwnd)) continue;
+                wchar_t tbuf[256]{};
+                const int tlen = GetWindowTextW(card.hwnd, tbuf, static_cast<int>(std::size(tbuf)));
+                std::string next_title = tlen > 0
+                    ? platform::WideToUtf8(std::wstring(tbuf, static_cast<std::size_t>(tlen)))
+                    : entries_[*preview_entry_idx_].label_utf8;
+                const bool next_fg = (card.hwnd == fg && !IsIconic(card.hwnd));
+                if (next_title != card.title_utf8 || next_fg != card.is_active_foreground) {
+                    card.title_utf8 = std::move(next_title);
+                    card.is_active_foreground = next_fg;
+                    need_redraw = true;
+                }
+            }
+            if (need_redraw) {
+                RenderPreview();
+            }
+        }
     }
 
     if (visible_) {
@@ -497,21 +638,24 @@ void BottomDockBar::RepositionWindows() {
         : platform::DesktopHost::GetPrimaryWorkAreaPx();
     const core::DipRect area_dip = core::ToDip(area_px, dpi);
 
-    // Bottom-Right Liquid Glass Capsule (4 crisp zones: ModeDot | 2-line Clock/Date | Wi-Fi+Vol+Bat% | Power)
+    // Bottom-Right Liquid Glass Capsule (5 crisp zones: ModeDot | ^ Tray | 2-line Clock/Date | Wi-Fi+Vol+Bat% | Power)
     const bool has_bat = telemetry_.battery_percent >= 0;
-    const float st_w = has_bat ? 244.0f : 198.0f;
+    const float st_w = has_bat ? 268.0f : 222.0f;
     status_card_dip_ = {st_w, kStatusCardH};
 
-    // Main Center Tahoe Liquid Glass Dock (sleek compact proportions)
+    // Main Center Tahoe Liquid Glass Dock (pure running apps + right-side Favorites button)
     const std::size_t n = entries_.size();
-    constexpr float kPadX = 12.0f;
+    constexpr float kPadX = 14.0f;
     constexpr float kDividerSpace = 14.0f;
     constexpr float kFolderBtn = 30.0f;
     const float apps_w = static_cast<float>(n) * kBaseIconDip +
                          static_cast<float>(n > 0 ? n - 1 : 0) * kIconGapDip;
+    const float raw_w = n > 0
+        ? (kPadX * 2.0f + apps_w + kDividerSpace + kFolderBtn)
+        : (kPadX * 2.0f + kFolderBtn);
     const float dock_w = std::clamp(
-        kPadX * 2.0f + apps_w + kDividerSpace + kFolderBtn,
-        130.0f,
+        raw_w,
+        54.0f,
         area_dip.width - st_w - 40.0f);
     dock_card_dip_ = {dock_w, kDockCardH};
 
@@ -525,14 +669,15 @@ void BottomDockBar::RepositionWindows() {
         kDockCardH + kPadShadow * 2.0f + kTopHeadroom,
     };
     const core::PxRect dock_outer_px = core::ToPx(dock_outer, dpi);
+    const bool dock_already_vis = visible_ && dock_hwnd_ != nullptr && IsWindowVisible(dock_hwnd_);
     SetWindowPos(
         dock_hwnd_,
-        HWND_TOPMOST,
+        dock_already_vis ? nullptr : HWND_TOPMOST,
         dock_outer_px.x,
         dock_outer_px.y,
         dock_outer_px.width,
         dock_outer_px.height,
-        SWP_NOACTIVATE | (visible_ ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+        SWP_NOACTIVATE | (dock_already_vis ? SWP_NOZORDER : 0U) | (visible_ ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     (void)dock_surface_.Resize({dock_outer_px.width, dock_outer_px.height});
     dock_surface_.SetGlassCardRect({kPadShadow, kPadShadow + kTopHeadroom, dock_w, kDockCardH}, kDockRadius);
 
@@ -545,14 +690,15 @@ void BottomDockBar::RepositionWindows() {
         kStatusCardH + kPadShadow * 2.0f,
     };
     const core::PxRect st_outer_px = core::ToPx(st_outer, dpi);
+    const bool st_already_vis = visible_ && status_hwnd_ != nullptr && IsWindowVisible(status_hwnd_);
     SetWindowPos(
         status_hwnd_,
-        HWND_TOPMOST,
+        st_already_vis ? nullptr : HWND_TOPMOST,
         st_outer_px.x,
         st_outer_px.y,
         st_outer_px.width,
         st_outer_px.height,
-        SWP_NOACTIVATE | (visible_ ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+        SWP_NOACTIVATE | (st_already_vis ? SWP_NOZORDER : 0U) | (visible_ ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     (void)status_surface_.Resize({st_outer_px.width, st_outer_px.height});
     status_surface_.SetGlassCardRect({kPadShadow, kPadShadow, st_w, kStatusCardH}, kStatusRadius);
 }
@@ -671,26 +817,32 @@ void BottomDockBar::RenderDock() {
     dc->CreateSolidColorBrush(D2D1::ColorF(0.08f, 0.11f, 0.18f, 0.88f), &tooltip_bg);
 
     const float mag_amt = std::clamp(hover_spring_.Value(), 0.0f, 1.0f);
-    const float max_scale = 1.0f + 0.18f * mag_amt;
-    const float baseline_y = h - 8.5f;
+    const float max_scale = 1.0f + 0.10f * mag_amt;
+    const float icon_cy = 21.0f; // Centered cleanly inside 46 DIP bar above running dot at y=42.5
 
     icon_slots_ = core::DockLayoutMath::ComputeMagnifiedSlots(
         entries_.size(),
-        12.0f,
+        14.0f,
         kBaseIconDip,
         kIconGapDip,
-        baseline_y,
+        35.0f,
         dock_hovering_ || mag_amt > 0.01f,
         dock_pointer_x_dip_,
         max_scale,
-        56.0f);
+        48.0f);
 
     for (std::size_t i = 0; i < entries_.size() && i < icon_slots_.size(); ++i) {
         const auto& e = entries_[i];
-        const auto& s = icon_slots_[i];
+        auto& s = icon_slots_[i];
+        const float sz = s.rect_dip.width;
+        // Keep magnified icon strictly centered in-place so it NEVER overflows the 46 DIP Dock bar!
+        s.rect_dip = {s.center_x_dip - sz * 0.5f, icon_cy - sz * 0.5f, sz, sz};
 
-        if (hovered_entry_.has_value() && *hovered_entry_ == i) {
-            const core::DipRect glow{s.rect_dip.x - 3.0f, s.rect_dip.y - 3.0f, s.rect_dip.width + 6.0f, s.rect_dip.height + 6.0f};
+        const bool show_tile =
+            (hovered_entry_.has_value() && *hovered_entry_ == i) ||
+            (preview_visible_ && preview_entry_idx_.has_value() && *preview_entry_idx_ == i);
+        if (show_tile) {
+            const core::DipRect glow{s.center_x_dip - 17.0f, 4.0f, 34.0f, 34.0f};
             dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(glow), 9.0f, 9.0f), soft_tile.Get());
         }
 
@@ -704,7 +856,12 @@ void BottomDockBar::RenderDock() {
 
         if (!e.hwnds.empty()) {
             const float dy = h - 3.6f;
-            if (e.is_active) {
+            if (e.is_active && e.hwnds.size() >= 2) {
+                dc->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(s.center_x_dip - 7.5f, dy - 1.3f, s.center_x_dip + 2.5f, dy + 1.3f), 1.3f, 1.3f),
+                    accent.Get());
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(s.center_x_dip + 6.0f, dy), 1.55f, 1.55f), accent.Get());
+            } else if (e.is_active) {
                 dc->FillRoundedRectangle(
                     D2D1::RoundedRect(D2D1::RectF(s.center_x_dip - 6.0f, dy - 1.3f, s.center_x_dip + 6.0f, dy + 1.3f), 1.3f, 1.3f),
                     accent.Get());
@@ -717,28 +874,29 @@ void BottomDockBar::RenderDock() {
         }
     }
 
-    folder_btn_rect_ = {w - 12.0f - 30.0f, (h - 30.0f) * 0.5f - 0.5f, 30.0f, 30.0f};
-    const float div_x = folder_btn_rect_.x - 7.5f;
-    dc->DrawLine(D2D1::Point2F(div_x, 11.0f), D2D1::Point2F(div_x, h - 11.0f), tile_border.Get(), 0.85f);
+    folder_btn_rect_ = {w - 14.0f - 30.0f, (h - 30.0f) * 0.5f, 30.0f, 30.0f};
+    if (!entries_.empty()) {
+        const float div_x = folder_btn_rect_.x - 7.5f;
+        dc->DrawLine(D2D1::Point2F(div_x, 11.0f), D2D1::Point2F(div_x, h - 11.0f), tile_border.Get(), 0.85f);
+    }
 
+    const bool fav_lit = hover_folder_btn_ || favorites_popup_open_;
     const D2D1_ROUNDED_RECT frr = D2D1::RoundedRect(ToD2D(folder_btn_rect_), 9.0f, 9.0f);
     dc->FillRoundedRectangle(frr, soft_tile.Get());
-    dc->DrawRoundedRectangle(frr, hover_folder_btn_ ? accent.Get() : tile_border.Get(), hover_folder_btn_ ? 1.25f : 0.9f);
-    const wchar_t fld_g[] = L"\uE8B7";
-    dc->DrawTextW(fld_g, 1, icon_format_.Get(), ToD2D(folder_btn_rect_), hover_folder_btn_ ? accent.Get() : text.Get());
+    dc->DrawRoundedRectangle(frr, fav_lit ? accent.Get() : tile_border.Get(), fav_lit ? 1.25f : 0.9f);
+    const wchar_t fld_g[] = L"\uE8A9";
+    dc->DrawTextW(fld_g, 1, icon_format_.Get(), ToD2D(folder_btn_rect_), fav_lit ? accent.Get() : text.Get());
 
     if (!preview_visible_ && (hovered_entry_.has_value() || hover_folder_btn_)) {
         std::string tip_utf8;
         float tip_cx = 0.0f;
-        float tip_bottom = -8.0f;
+        constexpr float tip_bottom = -6.0f;
         if (hovered_entry_.has_value() && *hovered_entry_ < entries_.size() && *hovered_entry_ < icon_slots_.size()) {
             tip_utf8 = entries_[*hovered_entry_].label_utf8;
             tip_cx = icon_slots_[*hovered_entry_].center_x_dip;
-            tip_bottom = icon_slots_[*hovered_entry_].rect_dip.Top() - 7.0f;
         } else if (hover_folder_btn_) {
-            tip_utf8 = "收纳卡片";
+            tip_utf8 = "常用应用";
             tip_cx = folder_btn_rect_.Center().x;
-            tip_bottom = -8.0f;
         }
         if (!tip_utf8.empty()) {
             const std::wstring wtip = platform::Utf8ToWide(tip_utf8);
@@ -758,6 +916,7 @@ void BottomDockBar::RenderDock() {
 
 BottomDockBar::StatusZone BottomDockBar::HitTestStatusZone(core::DipPoint pt) const noexcept {
     if (st_mode_rect_.Contains(pt)) return StatusZone::ModeDot;
+    if (st_tray_rect_.Contains(pt)) return StatusZone::TrayOverflow;
     if (st_clock_rect_.Contains(pt)) return StatusZone::ClockDate;
     if (st_quick_rect_.Contains(pt)) return StatusZone::QuickCluster;
     if (st_power_rect_.Contains(pt)) return StatusZone::PowerBtn;
@@ -784,10 +943,11 @@ void BottomDockBar::RenderStatus() {
     dc->CreateSolidColorBrush(D2D1::ColorF(0.22f, 0.64f, 0.88f, 0.28f), &active_bg);
     dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.20f), &div_brush);
 
-    // Compute 4 distinct interactive zones with individual hover/active capsules
+    // Compute 5 distinct interactive zones with individual hover/active capsules
     const bool has_bat = telemetry_.battery_percent >= 0;
-    st_mode_rect_ = {5.0f, 6.0f, 20.0f, h - 12.0f};
-    st_clock_rect_ = {26.0f, 4.0f, 62.0f, h - 8.0f};
+    st_mode_rect_ = {5.0f, 6.0f, 18.0f, h - 12.0f};
+    st_tray_rect_ = {24.0f, 5.0f, 24.0f, h - 10.0f};
+    st_clock_rect_ = {50.0f, 4.0f, 62.0f, h - 8.0f};
     st_power_rect_ = {w - 34.0f, 5.0f, 29.0f, h - 10.0f};
     st_quick_rect_ = {st_clock_rect_.Right() + 5.0f, 4.0f, st_power_rect_.x - 8.0f - (st_clock_rect_.Right() + 5.0f), h - 8.0f};
 
@@ -799,7 +959,23 @@ void BottomDockBar::RenderStatus() {
         D2D1::Ellipse(D2D1::Point2F(st_mode_rect_.Center().x, h * 0.5f), 3.6f, 3.6f),
         peek_desktop_active_ ? accent.Get() : muted.Get());
 
-    // Zone 2: Two-line Clock + Short Date (Click -> Liquid Glass Calendar Flyout!)
+    // Zone 2: ^ Background Tray Overflow (Left-click -> Native Win11 Overflow; Right-click -> Liquid Glass Background Apps)
+    const bool tray_active =
+        flyout_mode_ == FlyoutMode::BackgroundApps || platform::SystemControls::IsNativeTrayOverflowOpen();
+    if (tray_active) {
+        dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(st_tray_rect_), 8.0f, 8.0f), active_bg.Get());
+    } else if (hov_status_zone_ == StatusZone::TrayOverflow) {
+        dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(st_tray_rect_), 8.0f, 8.0f), hover_bg.Get());
+    }
+    const wchar_t tray_g[] = L"\uE70E";
+    dc->DrawTextW(
+        tray_g,
+        1,
+        status_icon_format_.Get(),
+        ToD2D(st_tray_rect_),
+        (tray_active || hov_status_zone_ == StatusZone::TrayOverflow) ? accent.Get() : text.Get());
+
+    // Zone 3: Two-line Clock + Short Date (Click -> Liquid Glass Calendar Flyout!)
     if (flyout_mode_ == FlyoutMode::Calendar) {
         dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(st_clock_rect_), 9.0f, 9.0f), active_bg.Get());
     } else if (hov_status_zone_ == StatusZone::ClockDate) {
@@ -864,8 +1040,23 @@ void BottomDockBar::OpenFlyout(FlyoutMode mode) {
         cal_year_ = telemetry_.year;
         cal_month_ = telemetry_.month;
         flyout_size_dip_ = {312.0f, 326.0f};
+    } else if (mode == FlyoutMode::BackgroundApps) {
+        bg_apps_.clear();
+        auto apps = platform::SystemControls::QueryBackgroundTrayApps();
+        const std::size_t cap = std::min<std::size_t>(apps.size(), 16);
+        bg_apps_.reserve(cap);
+        for (std::size_t i = 0; i < cap; ++i) {
+            BgAppRow row{};
+            row.icon_bmp = GetOrLoadIcon("bg:" + apps[i].exe_path_utf8, apps[i].hwnd, apps[i].exe_path_utf8);
+            row.app = std::move(apps[i]);
+            bg_apps_.push_back(std::move(row));
+        }
+        const std::size_t rows = bg_apps_.empty() ? 1 : (bg_apps_.size() + 3) / 4;
+        const float grid_h = static_cast<float>(rows) * 50.0f + static_cast<float>(rows > 0 ? rows - 1 : 0) * 8.0f;
+        flyout_size_dip_ = {252.0f, std::clamp(40.0f + grid_h + 18.0f, 114.0f, 340.0f)};
     } else {
-        flyout_size_dip_ = {308.0f, 148.0f};
+        // P1: macOS Tahoe Apple-Menu-Style Vertical Liquid Glass System & Power Menu
+        flyout_size_dip_ = {244.0f, 304.0f};
     }
 
     const float dpi = status_surface_.DpiScale();
@@ -904,6 +1095,11 @@ void BottomDockBar::OpenFlyout(FlyoutMode mode) {
     hov_cal_next_ = false;
     hov_cal_today_ = false;
     hov_cal_notif_ = false;
+    hov_bg_row_.reset();
+    hov_bg_close_.reset();
+    armed_bg_kill_.reset();
+    hov_bg_native_tray_ = false;
+    hov_bg_settings_ = false;
 
     if (mode == FlyoutMode::QuickHub || mode == FlyoutMode::Calendar) {
         SetTimer(sys_flyout_hwnd_, kTimerFlyoutLiveTick, 1000, nullptr);
@@ -952,11 +1148,89 @@ void BottomDockBar::RenderFlyout() {
         RenderQuickHubFlyout(dc, w, h);
     } else if (flyout_mode_ == FlyoutMode::Calendar) {
         RenderCalendarFlyout(dc, w, h);
+    } else if (flyout_mode_ == FlyoutMode::BackgroundApps) {
+        RenderBackgroundAppsFlyout(dc, w, h);
     } else if (flyout_mode_ == FlyoutMode::Power) {
         RenderPowerFlyout(dc, w, h);
     }
 
     (void)sys_flyout_surface_.EndDrawAndPresent(false);
+}
+
+void BottomDockBar::RenderBackgroundAppsFlyout(ID2D1DeviceContext* dc, float w, float h) {
+    platform::ComPtr<ID2D1SolidColorBrush> tile_bg, hov_bg, text, muted, accent, div_b;
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.065f), &tile_bg);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.17f), &hov_bg);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.97f, 0.98f, 1.0f, 0.98f), &text);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.75f, 0.82f, 0.92f, 0.80f), &muted);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.30f, 0.86f, 1.0f, 0.98f), &accent);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f), &div_b);
+
+    constexpr float kPad = 14.0f;
+    constexpr float kCell = 50.0f;
+    constexpr float kGap = 8.0f;
+    float y = 10.0f;
+
+    // Header: shows hovered app name cleanly, or default "后台应用"
+    const std::wstring hdr = (hov_bg_row_.has_value() && *hov_bg_row_ < bg_apps_.size())
+        ? platform::Utf8ToWide(bg_apps_[*hov_bg_row_].app.name_utf8)
+        : L"后台应用";
+    dc->DrawTextW(
+        hdr.c_str(),
+        static_cast<UINT32>(hdr.size()),
+        flyout_title_format_.Get(),
+        D2D1::RectF(kPad, y, w - kPad - 26.0f, y + 20.0f),
+        hov_bg_row_.has_value() ? accent.Get() : text.Get());
+
+    // Compact top-right gear icon -> Taskbar tray settings
+    bg_settings_rect_ = {w - kPad - 22.0f, y - 1.0f, 22.0f, 22.0f};
+    bg_native_tray_rect_ = {};
+    if (hov_bg_settings_) {
+        dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(bg_settings_rect_), 6.0f, 6.0f), hov_bg.Get());
+    }
+    const wchar_t gear_g[] = L"\uE713";
+    dc->DrawTextW(gear_g, 1, status_icon_format_.Get(), ToD2D(bg_settings_rect_), hov_bg_settings_ ? text.Get() : muted.Get());
+
+    y += 26.0f;
+    dc->DrawLine(D2D1::Point2F(kPad, y), D2D1::Point2F(w - kPad, y), div_b.Get(), 0.75f);
+    y += 10.0f;
+
+    if (bg_apps_.empty()) {
+        const std::wstring empty_txt = L"暂无后台应用";
+        dc->DrawTextW(empty_txt.c_str(), static_cast<UINT32>(empty_txt.size()), sys_label_format_.Get(), D2D1::RectF(kPad, y, w - kPad, h - 10.0f), muted.Get());
+        return;
+    }
+
+    // 4-column Liquid Glass Tray Icon Grid (Windows 11 overflow layout, zero native taskbar flash!)
+    for (std::size_t i = 0; i < bg_apps_.size(); ++i) {
+        auto& r = bg_apps_[i];
+        const std::size_t col = i % 4;
+        const std::size_t row = i / 4;
+        const float cx = kPad + static_cast<float>(col) * (kCell + kGap);
+        const float cy = y + static_cast<float>(row) * (kCell + kGap);
+        r.row_rect = {cx, cy, kCell, kCell};
+        r.close_rect = {};
+
+        const bool hov = hov_bg_row_.has_value() && *hov_bg_row_ == i;
+        const D2D1_ROUNDED_RECT trr = D2D1::RoundedRect(ToD2D(r.row_rect), 12.0f, 12.0f);
+        dc->FillRoundedRectangle(trr, hov ? hov_bg.Get() : tile_bg.Get());
+        if (hov) {
+            dc->DrawRoundedRectangle(trr, div_b.Get(), 0.9f);
+        }
+
+        const D2D1_RECT_F icon_rc = D2D1::RectF(cx + 11.0f, cy + 9.0f, cx + 39.0f, cy + 37.0f);
+        if (r.icon_bmp != nullptr) {
+            dc->DrawBitmap(r.icon_bmp.Get(), icon_rc, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        } else {
+            const wchar_t g[] = L"\uE737";
+            dc->DrawTextW(g, 1, icon_format_.Get(), icon_rc, text.Get());
+        }
+
+        // Subtle bottom dot for tray-resident background apps
+        if (r.app.is_background_only) {
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + kCell * 0.5f, cy + kCell - 5.5f), 2.0f, 2.0f), accent.Get());
+        }
+    }
 }
 
 void BottomDockBar::RenderQuickHubFlyout(ID2D1DeviceContext* dc, float w, float h) {
@@ -1180,70 +1454,127 @@ void BottomDockBar::RenderCalendarFlyout(ID2D1DeviceContext* dc, float w, float 
 
 void BottomDockBar::RenderPowerFlyout(ID2D1DeviceContext* dc, float w, float h) {
     (void)h;
-    platform::ComPtr<ID2D1SolidColorBrush> tile_bg, hov_bg, danger_bg, danger_armed_bg, text, muted, accent, danger_txt, div_b;
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.075f), &tile_bg);
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f), &hov_bg);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.94f, 0.26f, 0.28f, 0.24f), &danger_bg);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.92f, 0.20f, 0.24f, 0.72f), &danger_armed_bg);
+    platform::ComPtr<ID2D1SolidColorBrush> hov_blue, hov_border, danger_armed_bg, danger_ring, text, muted, shortcut_b, div_b;
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.20f, 0.56f, 0.90f, 0.44f), &hov_blue);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.45f, 0.80f, 1.0f, 0.34f), &hov_border);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.88f, 0.24f, 0.28f, 0.82f), &danger_armed_bg);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.56f, 0.56f, 0.90f), &danger_ring);
     dc->CreateSolidColorBrush(D2D1::ColorF(0.97f, 0.98f, 1.0f, 0.98f), &text);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.78f, 0.84f, 0.94f, 0.82f), &muted);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.30f, 0.86f, 1.0f, 0.98f), &accent);
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.62f, 0.62f, 0.98f), &danger_txt);
-    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.15f), &div_b);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.74f, 0.81f, 0.92f, 0.78f), &muted);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.68f, 0.76f, 0.88f, 0.62f), &shortcut_b);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.13f), &div_b);
 
-    struct SysItem {
+    // 1. Compact User + Uptime micro-header (macOS Tahoe style)
+    wchar_t user_buf[64]{};
+    const DWORD ulen = GetEnvironmentVariableW(L"USERNAME", user_buf, static_cast<DWORD>(std::size(user_buf)));
+    const std::wstring uname = (ulen > 0 && ulen < std::size(user_buf)) ? std::wstring(user_buf, ulen) : L"User";
+    const std::uint64_t up_mins = GetTickCount64() / 60000ULL;
+    const std::wstring uptime_str = (up_mins >= 60)
+        ? std::format(L"{} · 运行 {}h {}m", uname, up_mins / 60ULL, up_mins % 60ULL)
+        : std::format(L"{} · 运行 {}m", uname, up_mins);
+
+    const wchar_t usr_g[] = L"\uE77B";
+    dc->DrawTextW(usr_g, 1, status_icon_format_.Get(), D2D1::RectF(12.0f, 8.0f, 34.0f, 32.0f), muted.Get());
+    dc->DrawTextW(
+        uptime_str.c_str(),
+        static_cast<UINT32>(uptime_str.size()),
+        flyout_sub_format_.Get(),
+        D2D1::RectF(35.0f, 8.0f, w - 12.0f, 32.0f),
+        muted.Get());
+
+    float y = 36.0f;
+    dc->DrawLine(D2D1::Point2F(12.0f, y), D2D1::Point2F(w - 12.0f, y), div_b.Get(), 0.75f);
+    y += 5.0f;
+
+    struct AppleMenuRow {
         const wchar_t* glyph;
         const wchar_t* label;
         const wchar_t* armed_label;
+        const wchar_t* shortcut;
         bool destructive;
+        bool divider_after;
     };
-    const SysItem items[8] = {
-        {L"\uE713", L"系统设置", L"系统设置", false},
-        {L"\uE9D9", L"任务管理", L"任务管理", false},
-        {L"\uE7A8", L"屏幕截图", L"屏幕截图", false},
-        {L"\uE8AB", L"原生桌面", L"原生桌面", false},
-        {L"\uE72E", L"锁定屏幕", L"锁定屏幕", false},
-        {L"\uE708", L"睡眠", L"睡眠", false},
-        {L"\uE777", L"重启", L"确认重启", true},
-        {L"\uE7E8", L"关机", L"确认关机", true},
+    const AppleMenuRow rows[8] = {
+        {L"\uE713", L"系统设置...", L"系统设置...", L"Win+I", false, false},
+        {L"\uE9D9", L"任务管理器", L"任务管理器", L"Ctrl+Shift+Esc", false, false},
+        {L"\uE756", L"终端", L"终端", L"", false, false},
+        {L"\uE8AB", L"切换原生桌面", L"切换原生桌面", L"Ctrl+Alt+D", false, true},
+        {L"\uE708", L"睡眠", L"睡眠", L"", false, false},
+        {L"\uE777", L"重新启动...", L"再次点击确认重启", L"", true, false},
+        {L"\uE7E8", L"关机...", L"再次点击确认关机", L"", true, true},
+        {L"\uE72E", L"锁定屏幕", L"锁定屏幕", L"Win+L", false, false},
     };
 
-    constexpr float kPad = 12.0f;
-    constexpr float kGap = 8.0f;
-    const float btn_w = (w - kPad * 2.0f - kGap * 3.0f) / 4.0f;
-    constexpr float kBtnH = 54.0f;
+    constexpr float kRowPadX = 6.0f;
+    constexpr float kRowH = 29.0f;
 
     for (std::size_t i = 0; i < 8; ++i) {
-        const std::size_t row = i / 4;
-        const std::size_t col = i % 4;
-        const float bx = kPad + static_cast<float>(col) * (btn_w + kGap);
-        const float by = kPad + static_cast<float>(row) * (kBtnH + 16.0f);
-        power_btn_rects_[i] = {bx, by, btn_w, kBtnH};
+        power_btn_rects_[i] = {kRowPadX, y, w - kRowPadX * 2.0f, kRowH};
+        const D2D1_RECT_F rc = ToD2D(power_btn_rects_[i]);
+        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rc, 7.5f, 7.5f);
 
         const bool hov = hov_power_btn_.has_value() && *hov_power_btn_ == i;
         const bool armed = armed_danger_btn_.has_value() && *armed_danger_btn_ == i;
 
-        ID2D1SolidColorBrush* bg = tile_bg.Get();
-        if (armed) bg = danger_armed_bg.Get();
-        else if (hov) bg = items[i].destructive ? danger_bg.Get() : hov_bg.Get();
-
-        const D2D1_ROUNDED_RECT brr = D2D1::RoundedRect(ToD2D(power_btn_rects_[i]), 12.0f, 12.0f);
-        dc->FillRoundedRectangle(brr, bg);
         if (armed) {
-            dc->DrawRoundedRectangle(brr, danger_txt.Get(), 1.2f);
+            dc->FillRoundedRectangle(rr, danger_armed_bg.Get());
+            dc->DrawRoundedRectangle(rr, danger_ring.Get(), 0.9f);
+        } else if (hov && rows[i].destructive) {
+            // Signature P1 Tahoe Blue -> Warm Coral hover pill for Restart / Shut Down
+            const D2D1_GRADIENT_STOP stops[2] = {
+                {0.0f, D2D1::ColorF(0.22f, 0.56f, 0.80f, 0.64f)},
+                {1.0f, D2D1::ColorF(0.92f, 0.43f, 0.39f, 0.74f)},
+            };
+            platform::ComPtr<ID2D1GradientStopCollection> sc;
+            if (SUCCEEDED(dc->CreateGradientStopCollection(stops, 2, &sc)) && sc) {
+                platform::ComPtr<ID2D1LinearGradientBrush> grad;
+                if (SUCCEEDED(dc->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(rc.left, rc.top), D2D1::Point2F(rc.right, rc.top)),
+                        sc.Get(),
+                        &grad)) &&
+                    grad) {
+                    dc->FillRoundedRectangle(rr, grad.Get());
+                }
+            }
+        } else if (hov) {
+            dc->FillRoundedRectangle(rr, hov_blue.Get());
+            dc->DrawRoundedRectangle(rr, hov_border.Get(), 0.75f);
         }
 
-        ID2D1SolidColorBrush* fg = armed
-            ? text.Get()
-            : (items[i].destructive && hov ? danger_txt.Get() : (hov ? accent.Get() : text.Get()));
+        dc->DrawTextW(
+            rows[i].glyph,
+            1,
+            status_icon_format_.Get(),
+            D2D1::RectF(rc.left + 6.0f, rc.top, rc.left + 28.0f, rc.bottom),
+            text.Get());
 
-        dc->DrawTextW(items[i].glyph, 1, sys_icon_format_.Get(), D2D1::RectF(bx, by + 5.0f, bx + btn_w, by + 33.0f), fg);
-        const wchar_t* lbl = armed ? items[i].armed_label : items[i].label;
-        dc->DrawTextW(lbl, static_cast<UINT32>(wcslen(lbl)), sys_label_format_.Get(), D2D1::RectF(bx, by + 32.0f, bx + btn_w, by + kBtnH - 3.0f), armed ? text.Get() : (hov ? fg : muted.Get()));
+        const wchar_t* lbl = armed ? rows[i].armed_label : rows[i].label;
+        const float shortcut_reserve = (rows[i].shortcut[0] != L'\0' && !armed) ? 88.0f : 8.0f;
+        dc->DrawTextW(
+            lbl,
+            static_cast<UINT32>(wcslen(lbl)),
+            preview_title_format_.Get(),
+            D2D1::RectF(rc.left + 31.0f, rc.top, rc.right - shortcut_reserve, rc.bottom),
+            text.Get());
+
+        if (rows[i].shortcut[0] != L'\0' && !armed) {
+            status_pct_format_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            dc->DrawTextW(
+                rows[i].shortcut,
+                static_cast<UINT32>(wcslen(rows[i].shortcut)),
+                status_pct_format_.Get(),
+                D2D1::RectF(rc.right - 92.0f, rc.top, rc.right - 9.0f, rc.bottom),
+                hov ? text.Get() : shortcut_b.Get());
+            status_pct_format_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+
+        y += kRowH + 1.0f;
+        if (rows[i].divider_after) {
+            y += 3.5f;
+            dc->DrawLine(D2D1::Point2F(12.0f, y), D2D1::Point2F(w - 12.0f, y), div_b.Get(), 0.75f);
+            y += 4.5f;
+        }
     }
-
-    const float div_y = kPad + kBtnH + 8.0f;
-    dc->DrawLine(D2D1::Point2F(16.0f, div_y), D2D1::Point2F(w - 16.0f, div_y), div_b.Get(), 0.85f);
 }
 
 void BottomDockBar::ApplySliderAt(DragSlider slider, float local_x_dip) {
@@ -1262,110 +1593,327 @@ void BottomDockBar::ApplySliderAt(DragSlider slider, float local_x_dip) {
     }
 }
 
-void BottomDockBar::ShowHoverPreviewFor(std::size_t entry_idx) {
-    if (flyout_mode_ != FlyoutMode::None || entry_idx >= entries_.size() || entries_[entry_idx].hwnds.empty() || entry_idx >= icon_slots_.size()) {
+void BottomDockBar::ShowHoverPreviewFor(std::size_t entry_idx, bool pinned_by_click) {
+    if (context_menu_open_ || flyout_mode_ != FlyoutMode::None ||
+        entry_idx >= entries_.size() || entries_[entry_idx].hwnds.empty() || entry_idx >= icon_slots_.size()) {
         HideHoverPreview();
         return;
     }
 
-    HWND target = entries_[entry_idx].hwnds.front();
-    if (!IsWindow(target)) {
+    if (dock_hwnd_ != nullptr) {
+        KillTimer(dock_hwnd_, kTimerPreviewDelay);
+        KillTimer(dock_hwnd_, kTimerPreviewDismiss);
+    }
+
+    // Already showing this exact app's thumbnail strip -> optionally upgrade to click-pinned mode without flicker
+    if (preview_visible_ && preview_entry_idx_.has_value() && *preview_entry_idx_ == entry_idx &&
+        !preview_items_.empty()) {
+        if (pinned_by_click && !preview_pinned_by_click_) {
+            preview_pinned_by_click_ = true;
+            preview_prev_mouse_down_ = AnyMouseButtonDown();
+            if (preview_hwnd_ != nullptr) {
+                SetTimer(preview_hwnd_, kTimerPreviewPinnedWatch, 35, nullptr);
+            }
+            RenderPreview();
+        }
+        return;
+    }
+
+    // Switching from another app's strip -> cleanly stop any active Aero Peek & release previous thumbnails
+    live_peek_.Deactivate();
+    if (preview_hwnd_ != nullptr) {
+        KillTimer(preview_hwnd_, kTimerLivePeekDelay);
+        KillTimer(preview_hwnd_, kTimerPreviewPinnedWatch);
+    }
+    pending_peek_hwnd_ = nullptr;
+    hovered_preview_card_.reset();
+    preview_close_hover_ = false;
+    preview_items_.clear();
+
+    const auto& entry = entries_[entry_idx];
+    const HWND fg = GetForegroundWindow();
+    constexpr std::size_t kMaxPreviewCards = 8;
+
+    for (HWND h : entry.hwnds) {
+        if (h == nullptr || !IsWindow(h)) continue;
+        PreviewCardItem card{};
+        card.hwnd = h;
+        card.is_active_foreground = (h == fg && !IsIconic(h));
+
+        wchar_t tbuf[256]{};
+        const int tlen = GetWindowTextW(h, tbuf, static_cast<int>(std::size(tbuf)));
+        card.title_utf8 = tlen > 0
+            ? platform::WideToUtf8(std::wstring(tbuf, static_cast<std::size_t>(tlen)))
+            : entry.label_utf8;
+
+        (void)card.thumb.Register(preview_hwnd_, h);
+        const core::PxSize qsz = card.thumb.QuerySourceSize();
+        card.source_size_px = (qsz.width >= 160 && qsz.height >= 90) ? qsz : FallbackNormalWindowSize(h);
+
+        preview_items_.push_back(std::move(card));
+        if (preview_items_.size() >= kMaxPreviewCards) break;
+    }
+
+    if (preview_items_.empty()) {
         HideHoverPreview();
         return;
     }
 
-    preview_target_hwnd_ = target;
-    wchar_t tbuf[256]{};
-    const int tlen = GetWindowTextW(target, tbuf, static_cast<int>(std::size(tbuf)));
-    preview_title_utf8_ = tlen > 0 ? platform::WideToUtf8(std::wstring(tbuf, static_cast<std::size_t>(tlen))) : entries_[entry_idx].label_utf8;
+    preview_entry_idx_ = entry_idx;
+    preview_visible_ = true;
+    preview_pinned_by_click_ = pinned_by_click;
+    if (pinned_by_click && preview_hwnd_ != nullptr) {
+        preview_prev_mouse_down_ = AnyMouseButtonDown();
+        SetTimer(preview_hwnd_, kTimerPreviewPinnedWatch, 35, nullptr);
+    }
 
-    RECT dock_rc{};
-    GetWindowRect(dock_hwnd_, &dock_rc);
+    ReflowAndPositionPreviewStrip();
+    RenderDock();
+    RenderPreview();
+}
+
+void BottomDockBar::ReflowAndPositionPreviewStrip() {
+    if (!preview_visible_ || preview_items_.empty() || !preview_entry_idx_.has_value() ||
+        *preview_entry_idx_ >= icon_slots_.size() || dock_hwnd_ == nullptr || preview_hwnd_ == nullptr) {
+        return;
+    }
+
     const float dpi = dock_surface_.DpiScale();
-    const float icon_screen_cx_dip = static_cast<float>(dock_rc.left) / dpi + kPadShadow + icon_slots_[entry_idx].center_x_dip;
-    const float dock_top_dip = static_cast<float>(dock_rc.top) / dpi + kPadShadow + kTopHeadroom;
+    preview_surface_.SetDpiScale(dpi);
 
     const core::PxRect area_px = platform::DesktopHost::GetPrimaryMonitorRectPx();
     const core::DipRect area_dip = core::ToDip(area_px, dpi);
-    const float px = std::clamp(icon_screen_cx_dip - kPreviewW * 0.5f, area_dip.Left() + 12.0f, area_dip.Right() - kPreviewW - 12.0f);
-    const float py = std::max(area_dip.Top() + 12.0f, dock_top_dip - kPreviewH - 14.0f);
 
-    const core::DipRect outer{px - kPadShadow, py - kPadShadow, kPreviewW + kPadShadow * 2.0f, kPreviewH + kPadShadow * 2.0f};
+    std::vector<core::PxSize> src_sizes;
+    src_sizes.reserve(preview_items_.size());
+    for (auto& card : preview_items_) {
+        const core::PxSize live_q = card.thumb.QuerySourceSize();
+        if (live_q.width >= 160 && live_q.height >= 90) {
+            card.source_size_px = live_q;
+        }
+        src_sizes.push_back(card.source_size_px);
+    }
+
+    const core::DockThumbnailStripLayout strip =
+        core::DockLayoutMath::ComputeThumbnailStripLayout(src_sizes, area_dip.width - 24.0f);
+    preview_strip_dip_ = strip.strip_size_dip;
+
+    for (std::size_t i = 0; i < preview_items_.size() && i < strip.cards.size(); ++i) {
+        preview_items_[i].card_rect = strip.cards[i].card_rect;
+        preview_items_[i].close_rect = strip.cards[i].close_rect;
+        preview_items_[i].thumb_box_rect = strip.cards[i].thumb_box_rect;
+        preview_items_[i].fitted_thumb_rect = strip.cards[i].fitted_thumb_rect;
+    }
+
+    RECT dock_rc{};
+    GetWindowRect(dock_hwnd_, &dock_rc);
+    const float icon_screen_cx_dip =
+        static_cast<float>(dock_rc.left) / dpi + kPadShadow + icon_slots_[*preview_entry_idx_].center_x_dip;
+    const float dock_top_dip = static_cast<float>(dock_rc.top) / dpi + kPadShadow + kTopHeadroom;
+
+    const float strip_w = preview_strip_dip_.width;
+    const float strip_h = preview_strip_dip_.height;
+    const float px = std::clamp(
+        icon_screen_cx_dip - strip_w * 0.5f,
+        area_dip.Left() + 12.0f,
+        std::max(area_dip.Left() + 12.0f, area_dip.Right() - strip_w - 12.0f));
+    const float py = std::max(area_dip.Top() + 12.0f, dock_top_dip - strip_h - 10.0f);
+
+    preview_screen_card_dip_ = {px, py, strip_w, strip_h};
+
+    const core::DipRect outer{
+        px - kPadShadow,
+        py - kPadShadow,
+        strip_w + kPadShadow * 2.0f,
+        strip_h + kPadShadow * 2.0f,
+    };
     const core::PxRect outer_px = core::ToPx(outer, dpi);
 
-    SetWindowPos(preview_hwnd_, HWND_TOPMOST, outer_px.x, outer_px.y, outer_px.width, outer_px.height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(
+        preview_hwnd_,
+        HWND_TOPMOST,
+        outer_px.x,
+        outer_px.y,
+        outer_px.width,
+        outer_px.height,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW);
     (void)preview_surface_.Resize({outer_px.width, outer_px.height});
-    preview_surface_.SetGlassCardRect({kPadShadow, kPadShadow, kPreviewW, kPreviewH}, 15.0f);
+    preview_surface_.SetGlassCardRect({kPadShadow, kPadShadow, strip_w, strip_h}, 15.0f);
+}
 
-    (void)preview_thumb_.Register(preview_hwnd_, target);
-    preview_visible_ = true;
+void BottomDockBar::ClosePreviewCardAt(std::size_t card_idx) {
+    if (card_idx >= preview_items_.size()) {
+        return;
+    }
+
+    live_peek_.Deactivate();
+    if (preview_hwnd_ != nullptr) {
+        KillTimer(preview_hwnd_, kTimerLivePeekDelay);
+    }
+    pending_peek_hwnd_ = nullptr;
+
+    HWND target = preview_items_[card_idx].hwnd;
+    preview_items_[card_idx].thumb.Hide();
+    preview_items_[card_idx].thumb.Reset();
+    preview_items_.erase(preview_items_.begin() + static_cast<std::ptrdiff_t>(card_idx));
+
+    if (preview_entry_idx_.has_value() && *preview_entry_idx_ < entries_.size()) {
+        auto& vec = entries_[*preview_entry_idx_].hwnds;
+        std::erase(vec, target);
+    }
+
+    if (target != nullptr && IsWindow(target)) {
+        platform::WindowTracker::CloseWindowGracefully(target);
+    }
+
+    hovered_preview_card_.reset();
     preview_close_hover_ = false;
+
+    if (preview_items_.empty()) {
+        HideHoverPreview();
+        RefreshState();
+        return;
+    }
+
+    ReflowAndPositionPreviewStrip();
     RenderDock();
     RenderPreview();
 }
 
 void BottomDockBar::HideHoverPreview() noexcept {
+    live_peek_.Deactivate();
+    pending_peek_hwnd_ = nullptr;
     if (dock_hwnd_ != nullptr) {
         KillTimer(dock_hwnd_, kTimerPreviewDelay);
         KillTimer(dock_hwnd_, kTimerPreviewDismiss);
     }
-    preview_thumb_.Hide();
-    preview_thumb_.Reset();
+    if (preview_hwnd_ != nullptr) {
+        KillTimer(preview_hwnd_, kTimerLivePeekDelay);
+        KillTimer(preview_hwnd_, kTimerPreviewPinnedWatch);
+    }
+    for (auto& card : preview_items_) {
+        card.thumb.Hide();
+        card.thumb.Reset();
+    }
+    preview_items_.clear();
+    const bool was_visible = preview_visible_;
     preview_visible_ = false;
-    preview_target_hwnd_ = nullptr;
+    preview_pinned_by_click_ = false;
+    preview_entry_idx_.reset();
+    hovered_preview_card_.reset();
+    preview_close_hover_ = false;
     if (preview_hwnd_ != nullptr) {
         ShowWindow(preview_hwnd_, SW_HIDE);
+    }
+    if (was_visible && visible_) {
+        RenderDock();
     }
 }
 
 void BottomDockBar::RenderPreview() {
-    if (!preview_visible_) return;
+    if (!preview_visible_ || preview_items_.empty()) return;
     ID2D1DeviceContext* dc = preview_surface_.BeginDraw();
     if (!dc) return;
+
+    const float strip_w = preview_strip_dip_.width;
+    const float strip_h = preview_strip_dip_.height;
 
     dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
     dc->SetTransform(D2D1::Matrix3x2F::Translation(kPadShadow, kPadShadow));
 
-    DrawLiquidGlassCapsule(dc, preview_surface_.HasLiveBackdropBlur(), kPreviewW, kPreviewH, 15.0f);
+    DrawLiquidGlassCapsule(dc, preview_surface_.HasLiveBackdropBlur(), strip_w, strip_h, 15.0f);
 
-    platform::ComPtr<ID2D1SolidColorBrush> inner_b, text_b, danger_b;
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.04f, 0.06f, 0.10f, 0.88f), &inner_b);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.98f, 1.0f, 0.97f), &text_b);
-    dc->CreateSolidColorBrush(D2D1::ColorF(0.94f, 0.28f, 0.30f, 0.36f), &danger_b);
+    platform::ComPtr<ID2D1SolidColorBrush> card_hov_b, card_act_border, inner_b, text_b, muted_b, danger_b;
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f), &card_hov_b);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.32f, 0.84f, 1.0f, 0.58f), &card_act_border);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.04f, 0.06f, 0.10f, 0.86f), &inner_b);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.98f, 1.0f, 0.98f), &text_b);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.82f, 0.86f, 0.94f, 0.88f), &muted_b);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.92f, 0.25f, 0.28f, 0.88f), &danger_b);
 
-    const std::wstring wt = platform::Utf8ToWide(preview_title_utf8_);
-    dc->DrawTextW(wt.c_str(), static_cast<UINT32>(wt.size()), preview_title_format_.Get(), D2D1::RectF(12.0f, 0.0f, kPreviewW - 34.0f, kPreviewHeaderH), text_b.Get());
-
-    const core::DipRect cls_rc{kPreviewW - 28.0f, 4.0f, 22.0f, 22.0f};
-    if (preview_close_hover_) {
-        dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(cls_rc), 6.0f, 6.0f), danger_b.Get());
+    ID2D1Bitmap1* app_icon = nullptr;
+    if (preview_entry_idx_.has_value() && *preview_entry_idx_ < entries_.size()) {
+        app_icon = entries_[*preview_entry_idx_].icon_bmp.Get();
     }
-    const wchar_t xg[] = L"\uE711";
-    dc->DrawTextW(xg, 1, status_icon_format_.Get(), ToD2D(cls_rc), text_b.Get());
 
-    const core::DipRect inner{8.0f, kPreviewHeaderH, kPreviewW - 16.0f, kPreviewH - kPreviewHeaderH - 8.0f};
-    dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(inner), 9.0f, 9.0f), inner_b.Get());
+    for (std::size_t i = 0; i < preview_items_.size(); ++i) {
+        const auto& card = preview_items_[i];
+        const bool is_hov = hovered_preview_card_.has_value() && *hovered_preview_card_ == i;
+
+        const D2D1_ROUNDED_RECT card_rr = D2D1::RoundedRect(ToD2D(card.card_rect), 10.5f, 10.5f);
+        if (is_hov) {
+            dc->FillRoundedRectangle(card_rr, card_hov_b.Get());
+        }
+        if (is_hov || card.is_active_foreground) {
+            dc->DrawRoundedRectangle(
+                card_rr,
+                card_act_border.Get(),
+                is_hov ? 1.2f : 0.85f);
+        }
+
+        // Left 16x16 app icon inside card header (matching Windows 11 TaskListThumbnailWnd!)
+        float title_left = card.card_rect.x + 9.0f;
+        if (app_icon != nullptr) {
+            const D2D1_RECT_F ico_rc = D2D1::RectF(
+                card.card_rect.x + 8.0f,
+                card.card_rect.y + 7.0f,
+                card.card_rect.x + 24.0f,
+                card.card_rect.y + 23.0f);
+            dc->DrawBitmap(app_icon, ico_rc, 0.96f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            title_left = card.card_rect.x + 29.0f;
+        }
+
+        // Show top-right 'x' close button on hovered card (or single-card hover), giving full title width otherwise
+        const float title_right = is_hov ? (card.close_rect.x - 4.0f) : (card.card_rect.Right() - 8.0f);
+        const std::wstring wt = platform::Utf8ToWide(card.title_utf8);
+        dc->DrawTextW(
+            wt.c_str(),
+            static_cast<UINT32>(wt.size()),
+            preview_title_format_.Get(),
+            D2D1::RectF(title_left, card.card_rect.y, std::max(title_left + 12.0f, title_right), card.card_rect.y + 30.0f),
+            is_hov ? text_b.Get() : muted_b.Get());
+
+        if (is_hov) {
+            if (preview_close_hover_) {
+                dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(card.close_rect), 6.0f, 6.0f), danger_b.Get());
+            }
+            const wchar_t xg[] = L"\uE711";
+            dc->DrawTextW(xg, 1, status_icon_format_.Get(), ToD2D(card.close_rect), text_b.Get());
+        }
+
+        dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(card.thumb_box_rect), 8.0f, 8.0f), inner_b.Get());
+    }
 
     (void)preview_surface_.EndDrawAndPresent(false);
 
-    if (preview_thumb_.IsValid()) {
-        const core::PxSize src = preview_thumb_.QuerySourceSize();
-        if (src.width > 0 && src.height > 0) {
-            const float dpi = preview_surface_.DpiScale();
-            const core::PxRect dest_px = core::ToPx(core::DipRect{kPadShadow + inner.x, kPadShadow + inner.y, inner.width, inner.height}, dpi);
-            const double sc = std::min(
-                static_cast<double>(dest_px.width) / static_cast<double>(src.width),
-                static_cast<double>(dest_px.height) / static_cast<double>(src.height));
-            const int fw = std::max(4, static_cast<int>(std::lround(src.width * sc)));
-            const int fh = std::max(4, static_cast<int>(std::lround(src.height * sc)));
-            const core::PxRect fit{
-                dest_px.x + (dest_px.width - fw) / 2,
-                dest_px.y + (dest_px.height - fh) / 2,
-                fw,
-                fh,
-            };
-            preview_thumb_.Update(fit, {0, 0, src.width, src.height}, 255, true);
+    const float dpi = preview_surface_.DpiScale();
+    for (const auto& card : preview_items_) {
+        if (!card.thumb.IsValid()) continue;
+        const core::PxSize src = card.thumb.QuerySourceSize();
+        if (src.width <= 0 || src.height <= 0) {
+            card.thumb.Hide();
+            continue;
         }
+        const core::PxRect box_px = core::ToPx(
+            core::DipRect{
+                kPadShadow + card.thumb_box_rect.x,
+                kPadShadow + card.thumb_box_rect.y,
+                card.thumb_box_rect.width,
+                card.thumb_box_rect.height,
+            },
+            dpi);
+        const double sc = std::min(
+            static_cast<double>(box_px.width) / static_cast<double>(src.width),
+            static_cast<double>(box_px.height) / static_cast<double>(src.height));
+        const int fw = std::max(4, static_cast<int>(std::lround(src.width * sc)));
+        const int fh = std::max(4, static_cast<int>(std::lround(src.height * sc)));
+        const core::PxRect fit{
+            box_px.x + (box_px.width - fw) / 2,
+            box_px.y + (box_px.height - fh) / 2,
+            fw,
+            fh,
+        };
+        card.thumb.Update(fit, {0, 0, src.width, src.height}, 255, true);
     }
 }
 
@@ -1465,11 +2013,19 @@ LRESULT BottomDockBar::HandleDockMessage(UINT msg, WPARAM wp, LPARAM lp) noexcep
 
                 if (hit != hovered_entry_) {
                     hovered_entry_ = hit;
-                    if (hit.has_value() && !entries_[*hit].hwnds.empty()) {
-                        SetTimer(dock_hwnd_, kTimerPreviewDelay, 260, nullptr);
-                    } else {
+                    if (!context_menu_open_ && !favorites_popup_open_ &&
+                        hit.has_value() && !entries_[*hit].hwnds.empty()) {
+                        if (preview_visible_ && !preview_pinned_by_click_) {
+                            // Instant 0ms scrub across adjacent Dock icons when preview strip is already open
+                            ShowHoverPreviewFor(*hit, false);
+                        } else if (!preview_visible_) {
+                            SetTimer(dock_hwnd_, kTimerPreviewDelay, 240, nullptr);
+                        }
+                    } else if (!preview_pinned_by_click_) {
                         KillTimer(dock_hwnd_, kTimerPreviewDelay);
-                        HideHoverPreview();
+                        if (preview_visible_) {
+                            SetTimer(dock_hwnd_, kTimerPreviewDismiss, 200, nullptr);
+                        }
                     }
                 }
                 hover_folder_btn_ = hf;
@@ -1486,7 +2042,7 @@ LRESULT BottomDockBar::HandleDockMessage(UINT msg, WPARAM wp, LPARAM lp) noexcep
                 hover_folder_btn_ = false;
                 hover_spring_.SetTarget(0.0f);
                 KillTimer(dock_hwnd_, kTimerPreviewDelay);
-                if (preview_visible_) {
+                if (preview_visible_ && !preview_pinned_by_click_) {
                     SetTimer(dock_hwnd_, kTimerPreviewDismiss, 220, nullptr);
                 }
                 RenderDock();
@@ -1496,13 +2052,15 @@ LRESULT BottomDockBar::HandleDockMessage(UINT msg, WPARAM wp, LPARAM lp) noexcep
                 if (wp == kTimerPreviewDelay) {
                     KillTimer(dock_hwnd_, kTimerPreviewDelay);
                     if (hovered_entry_.has_value()) {
-                        ShowHoverPreviewFor(*hovered_entry_);
+                        ShowHoverPreviewFor(*hovered_entry_, false);
                     }
                     return 0;
                 }
                 if (wp == kTimerPreviewDismiss) {
                     KillTimer(dock_hwnd_, kTimerPreviewDismiss);
-                    HideHoverPreview();
+                    if (!preview_pinned_by_click_) {
+                        HideHoverPreview();
+                    }
                     return 0;
                 }
                 break;
@@ -1510,9 +2068,9 @@ LRESULT BottomDockBar::HandleDockMessage(UINT msg, WPARAM wp, LPARAM lp) noexcep
             case WM_LBUTTONUP: {
                 const core::DipPoint raw = core::ToDip(core::PxPoint{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, dock_surface_.DpiScale());
                 const core::DipPoint pt{raw.x - kPadShadow, raw.y - (kPadShadow + kTopHeadroom)};
-                HideHoverPreview();
 
                 if (folder_btn_rect_.Contains(pt)) {
+                    HideHoverPreview();
                     if (callbacks_.on_open_folder_stack) callbacks_.on_open_folder_stack();
                     return 0;
                 }
@@ -1525,19 +2083,30 @@ LRESULT BottomDockBar::HandleDockMessage(UINT msg, WPARAM wp, LPARAM lp) noexcep
                     };
                     if (hit_rc.Contains(pt)) {
                         const auto& e = entries_[i];
-                        if (!e.hwnds.empty()) {
-                            HWND target = e.hwnds.front();
+                        if (e.hwnds.size() >= 2) {
+                            // Native Windows 11 multi-window behavior: toggle side-by-side thumbnail picker!
+                            if (preview_visible_ && preview_entry_idx_.has_value() &&
+                                *preview_entry_idx_ == i && preview_pinned_by_click_) {
+                                HideHoverPreview();
+                            } else {
+                                ShowHoverPreviewFor(i, true);
+                            }
+                        } else if (!e.hwnds.empty()) {
+                            HideHoverPreview();
+                            HWND target = (e.mru_hwnd != nullptr && IsWindow(e.mru_hwnd)) ? e.mru_hwnd : e.hwnds.front();
                             if (e.is_active && GetForegroundWindow() == target && !IsIconic(target)) {
                                 ShowWindow(target, SW_MINIMIZE);
                             } else {
                                 platform::WindowTracker::ActivateWindow(target);
                             }
                         } else if (!e.launch_path_utf8.empty()) {
+                            HideHoverPreview();
                             (void)platform::ShellScanner::LaunchItem(e.launch_path_utf8);
                         }
                         return 0;
                     }
                 }
+                HideHoverPreview();
                 return 0;
             }
 
@@ -1561,8 +2130,9 @@ LRESULT BottomDockBar::HandleDockMessage(UINT msg, WPARAM wp, LPARAM lp) noexcep
                         info.key_lower = e.key_lower;
                         info.label_utf8 = e.label_utf8;
                         info.launch_path_utf8 = e.launch_path_utf8;
-                        info.primary_hwnd = e.hwnds.empty() ? nullptr : e.hwnds.front();
-                        info.is_pinned = e.is_pinned;
+                        info.primary_hwnd = (e.mru_hwnd != nullptr && IsWindow(e.mru_hwnd))
+                            ? e.mru_hwnd
+                            : (e.hwnds.empty() ? nullptr : e.hwnds.front());
                         info.is_running = !e.hwnds.empty();
                         callbacks_.on_request_item_menu(info, {sp.x, sp.y});
                         return 0;
@@ -1583,7 +2153,10 @@ LRESULT BottomDockBar::HandleDockMessage(UINT msg, WPARAM wp, LPARAM lp) noexcep
                     };
                     if (hit_rc.Contains(pt) && !entries_[i].hwnds.empty()) {
                         HideHoverPreview();
-                        platform::WindowTracker::CloseWindowGracefully(entries_[i].hwnds.front());
+                        HWND target = (entries_[i].mru_hwnd != nullptr && IsWindow(entries_[i].mru_hwnd))
+                            ? entries_[i].mru_hwnd
+                            : entries_[i].hwnds.front();
+                        platform::WindowTracker::CloseWindowGracefully(target);
                         return 0;
                     }
                 }
@@ -1639,18 +2212,50 @@ LRESULT BottomDockBar::HandleStatusMessage(UINT msg, WPARAM wp, LPARAM lp) noexc
                 const core::DipPoint pt{raw.x - kPadShadow, raw.y - kPadShadow};
                 switch (HitTestStatusZone(pt)) {
                     case StatusZone::ModeDot:
-                        if (callbacks_.on_toggle_desktop_mode) callbacks_.on_toggle_desktop_mode();
+                        HideSystemFlyout();
+                        if (callbacks_.on_show_desktop) callbacks_.on_show_desktop();
+                        break;
+                    case StatusZone::TrayOverflow:
+                        if (flyout_mode_ == FlyoutMode::BackgroundApps) {
+                            HideSystemFlyout();
+                        } else if (!platform::SystemControls::ToggleNativeTrayOverflow()) {
+                            OpenFlyout(FlyoutMode::BackgroundApps);
+                        } else {
+                            HideSystemFlyout();
+                            RenderStatus();
+                        }
                         break;
                     case StatusZone::ClockDate:
                         OpenFlyout(FlyoutMode::Calendar);
                         break;
                     case StatusZone::QuickCluster:
-                        OpenFlyout(FlyoutMode::QuickHub);
+                        HideSystemFlyout();
+                        platform::SystemControls::OpenNativeQuickSettings();
                         break;
                     case StatusZone::PowerBtn:
                         OpenFlyout(FlyoutMode::Power);
                         break;
                     case StatusZone::None:
+                        break;
+                }
+                return 0;
+            }
+
+            case WM_RBUTTONUP: {
+                const core::DipPoint raw = core::ToDip(core::PxPoint{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, status_surface_.DpiScale());
+                const core::DipPoint pt{raw.x - kPadShadow, raw.y - kPadShadow};
+                switch (HitTestStatusZone(pt)) {
+                    case StatusZone::TrayOverflow:
+                        OpenFlyout(FlyoutMode::BackgroundApps);
+                        break;
+                    case StatusZone::QuickCluster:
+                        OpenFlyout(FlyoutMode::QuickHub);
+                        break;
+                    case StatusZone::PowerBtn:
+                        HideSystemFlyout();
+                        platform::SystemControls::OpenNativePowerUserMenu();
+                        break;
+                    default:
                         break;
                 }
                 return 0;
@@ -1667,37 +2272,132 @@ LRESULT BottomDockBar::HandlePreviewMessage(UINT msg, WPARAM wp, LPARAM lp) noex
             case WM_MOUSEACTIVATE:
                 return MA_NOACTIVATE;
 
+            case WM_TIMER:
+                if (wp == kTimerLivePeekDelay) {
+                    KillTimer(preview_hwnd_, kTimerLivePeekDelay);
+                    if (preview_visible_ && hovered_preview_card_.has_value() &&
+                        pending_peek_hwnd_ != nullptr && IsWindow(pending_peek_hwnd_)) {
+                        live_peek_.Activate(pending_peek_hwnd_, preview_hwnd_);
+                    }
+                    return 0;
+                }
+                if (wp == kTimerPreviewPinnedWatch && preview_visible_ && preview_pinned_by_click_) {
+                    if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
+                        HideHoverPreview();
+                        return 0;
+                    }
+                    const bool cur_down = AnyMouseButtonDown();
+                    if (cur_down && !preview_prev_mouse_down_) {
+                        POINT pt{};
+                        if (GetCursorPos(&pt)) {
+                            const float dpi = preview_surface_.DpiScale();
+                            const core::DipPoint p_dip = core::ToDip(core::PxPoint{pt.x, pt.y}, dpi);
+                            const bool in_strip = preview_screen_card_dip_.Contains(p_dip);
+                            bool in_dock = false;
+                            if (!in_strip && dock_hwnd_ != nullptr) {
+                                RECT drc{};
+                                if (GetWindowRect(dock_hwnd_, &drc)) {
+                                    in_dock = PtInRect(&drc, pt) != FALSE;
+                                }
+                            }
+                            if (!in_strip && !in_dock) {
+                                HideHoverPreview();
+                                return 0;
+                            }
+                        }
+                    }
+                    preview_prev_mouse_down_ = cur_down;
+                    return 0;
+                }
+                break;
+
             case WM_MOUSEMOVE: {
                 KillTimer(dock_hwnd_, kTimerPreviewDismiss);
                 const core::DipPoint raw = core::ToDip(core::PxPoint{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, preview_surface_.DpiScale());
                 const core::DipPoint pt{raw.x - kPadShadow, raw.y - kPadShadow};
-                const core::DipRect cls_rc{kPreviewW - 28.0f, 4.0f, 22.0f, 22.0f};
-                const bool ch = cls_rc.Contains(pt);
-                if (ch != preview_close_hover_) {
-                    preview_close_hover_ = ch;
+
+                std::optional<std::size_t> hit_card;
+                bool hit_close = false;
+                for (std::size_t i = 0; i < preview_items_.size(); ++i) {
+                    if (preview_items_[i].card_rect.Contains(pt)) {
+                        hit_card = i;
+                        hit_close = preview_items_[i].close_rect.Contains(pt);
+                        break;
+                    }
+                }
+
+                if (hit_card != hovered_preview_card_ || hit_close != preview_close_hover_) {
+                    const bool card_changed = (hit_card != hovered_preview_card_);
+                    hovered_preview_card_ = hit_card;
+                    preview_close_hover_ = hit_close;
+
+                    if (card_changed) {
+                        if (hovered_preview_card_.has_value()) {
+                            pending_peek_hwnd_ = preview_items_[*hovered_preview_card_].hwnd;
+                            if (live_peek_.IsActive()) {
+                                // Instant 0ms switch when sliding between sibling window thumbnails!
+                                KillTimer(preview_hwnd_, kTimerLivePeekDelay);
+                                live_peek_.Activate(pending_peek_hwnd_, preview_hwnd_);
+                            } else {
+                                SetTimer(preview_hwnd_, kTimerLivePeekDelay, 85, nullptr);
+                            }
+                        } else {
+                            KillTimer(preview_hwnd_, kTimerLivePeekDelay);
+                            pending_peek_hwnd_ = nullptr;
+                            live_peek_.Deactivate();
+                        }
+                    }
                     RenderPreview();
                 }
+
                 TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, preview_hwnd_, 0};
                 TrackMouseEvent(&tme);
                 return 0;
             }
 
             case WM_MOUSELEAVE:
-                preview_close_hover_ = false;
-                SetTimer(dock_hwnd_, kTimerPreviewDismiss, 180, nullptr);
+                KillTimer(preview_hwnd_, kTimerLivePeekDelay);
+                pending_peek_hwnd_ = nullptr;
+                live_peek_.Deactivate();
+                if (hovered_preview_card_.has_value() || preview_close_hover_) {
+                    hovered_preview_card_.reset();
+                    preview_close_hover_ = false;
+                    RenderPreview();
+                }
+                if (!preview_pinned_by_click_) {
+                    SetTimer(dock_hwnd_, kTimerPreviewDismiss, 200, nullptr);
+                }
                 return 0;
 
             case WM_LBUTTONUP: {
                 const core::DipPoint raw = core::ToDip(core::PxPoint{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, preview_surface_.DpiScale());
                 const core::DipPoint pt{raw.x - kPadShadow, raw.y - kPadShadow};
-                const core::DipRect cls_rc{kPreviewW - 28.0f, 4.0f, 22.0f, 22.0f};
-                HWND target = preview_target_hwnd_;
+
+                for (std::size_t i = 0; i < preview_items_.size(); ++i) {
+                    if (preview_items_[i].card_rect.Contains(pt)) {
+                        if (preview_items_[i].close_rect.Contains(pt)) {
+                            ClosePreviewCardAt(i);
+                            return 0;
+                        }
+                        HWND target = preview_items_[i].hwnd;
+                        HideHoverPreview();
+                        if (target != nullptr && IsWindow(target)) {
+                            platform::WindowTracker::ActivateWindow(target);
+                        }
+                        return 0;
+                    }
+                }
                 HideHoverPreview();
-                if (target != nullptr) {
-                    if (cls_rc.Contains(pt)) {
-                        platform::WindowTracker::CloseWindowGracefully(target);
-                    } else {
-                        platform::WindowTracker::ActivateWindow(target);
+                return 0;
+            }
+
+            case WM_MBUTTONUP: {
+                const core::DipPoint raw = core::ToDip(core::PxPoint{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, preview_surface_.DpiScale());
+                const core::DipPoint pt{raw.x - kPadShadow, raw.y - kPadShadow};
+                for (std::size_t i = 0; i < preview_items_.size(); ++i) {
+                    if (preview_items_[i].card_rect.Contains(pt)) {
+                        ClosePreviewCardAt(i);
+                        return 0;
                     }
                 }
                 return 0;
@@ -1731,6 +2431,14 @@ LRESULT BottomDockBar::HandleSysFlyoutMessage(UINT msg, WPARAM wp, LPARAM lp) no
             case WM_KEYDOWN:
                 if (wp == VK_ESCAPE) {
                     HideSystemFlyout();
+                } else if (flyout_mode_ == FlyoutMode::Power) {
+                    if (wp == VK_DOWN) {
+                        hov_power_btn_ = hov_power_btn_.has_value() ? ((*hov_power_btn_ + 1) % 8) : 0;
+                        RenderFlyout();
+                    } else if (wp == VK_UP) {
+                        hov_power_btn_ = hov_power_btn_.has_value() ? ((*hov_power_btn_ + 7) % 8) : 7;
+                        RenderFlyout();
+                    }
                 }
                 return 0;
 
@@ -1820,6 +2528,29 @@ LRESULT BottomDockBar::HandleSysFlyoutMessage(UINT msg, WPARAM wp, LPARAM lp) no
                         hov_cal_notif_ = nf;
                         RenderFlyout();
                     }
+                } else if (flyout_mode_ == FlyoutMode::BackgroundApps) {
+                    std::optional<std::size_t> nr;
+                    std::optional<std::size_t> nc;
+                    for (std::size_t i = 0; i < bg_apps_.size(); ++i) {
+                        if (bg_apps_[i].close_rect.Contains(pt)) {
+                            nr = i;
+                            nc = i;
+                            break;
+                        }
+                        if (bg_apps_[i].row_rect.Contains(pt)) {
+                            nr = i;
+                            break;
+                        }
+                    }
+                    const bool bn = bg_native_tray_rect_.Contains(pt);
+                    const bool bs = bg_settings_rect_.Contains(pt);
+                    if (nr != hov_bg_row_ || nc != hov_bg_close_ || bn != hov_bg_native_tray_ || bs != hov_bg_settings_) {
+                        hov_bg_row_ = nr;
+                        hov_bg_close_ = nc;
+                        hov_bg_native_tray_ = bn;
+                        hov_bg_settings_ = bs;
+                        RenderFlyout();
+                    }
                 }
                 return 0;
             }
@@ -1837,24 +2568,24 @@ LRESULT BottomDockBar::HandleSysFlyoutMessage(UINT msg, WPARAM wp, LPARAM lp) no
                 if (flyout_mode_ == FlyoutMode::Power) {
                     for (std::size_t i = 0; i < power_btn_rects_.size(); ++i) {
                         if (!power_btn_rects_[i].Contains(pt)) continue;
-                        if (i == 6 || i == 7) {
+                        if (i == 5 || i == 6) {
                             if (!armed_danger_btn_.has_value() || *armed_danger_btn_ != i) {
                                 armed_danger_btn_ = i;
                                 RenderFlyout();
                                 return 0;
                             }
                             HideSystemFlyout();
-                            if (i == 6) platform::SystemControls::RestartSystem();
+                            if (i == 5) platform::SystemControls::RestartSystem();
                             else platform::SystemControls::ShutdownSystem();
                             return 0;
                         }
                         HideSystemFlyout();
                         if (i == 0) (void)platform::ShellScanner::OpenWindowsSettings("ms-settings:");
                         else if (i == 1) platform::SystemControls::OpenTaskManager();
-                        else if (i == 2) platform::SystemControls::TriggerScreenSnip();
+                        else if (i == 2) (void)platform::ShellScanner::OpenTerminalAtDesktop();
                         else if (i == 3 && callbacks_.on_toggle_desktop_mode) callbacks_.on_toggle_desktop_mode();
-                        else if (i == 4) platform::SystemControls::LockScreen();
-                        else if (i == 5) platform::SystemControls::SleepSystem();
+                        else if (i == 4) platform::SystemControls::SleepSystem();
+                        else if (i == 7) platform::SystemControls::LockScreen();
                         return 0;
                     }
                 } else if (flyout_mode_ == FlyoutMode::QuickHub) {
@@ -1921,10 +2652,62 @@ LRESULT BottomDockBar::HandleSysFlyoutMessage(UINT msg, WPARAM wp, LPARAM lp) no
                         platform::SystemControls::OpenNativeNotifications();
                         return 0;
                     }
+                } else if (flyout_mode_ == FlyoutMode::BackgroundApps) {
+                    if (bg_native_tray_rect_.Contains(pt)) {
+                        HideSystemFlyout();
+                        (void)platform::SystemControls::ToggleNativeTrayOverflow();
+                        return 0;
+                    }
+                    if (bg_settings_rect_.Contains(pt)) {
+                        HideSystemFlyout();
+                        platform::SystemControls::OpenTaskbarSettings();
+                        return 0;
+                    }
+                    for (std::size_t i = 0; i < bg_apps_.size(); ++i) {
+                        if (bg_apps_[i].close_rect.Contains(pt)) {
+                            if (armed_bg_kill_.has_value() && *armed_bg_kill_ == i) {
+                                platform::SystemControls::CloseBackgroundApp(bg_apps_[i].app, true);
+                                bg_apps_.erase(bg_apps_.begin() + static_cast<std::ptrdiff_t>(i));
+                                armed_bg_kill_.reset();
+                                RenderFlyout();
+                            } else {
+                                platform::SystemControls::CloseBackgroundApp(bg_apps_[i].app, false);
+                                armed_bg_kill_ = i;
+                                RenderFlyout();
+                            }
+                            return 0;
+                        }
+                        if (bg_apps_[i].row_rect.Contains(pt)) {
+                            const auto target = bg_apps_[i].app;
+                            HideSystemFlyout();
+                            platform::SystemControls::WakeBackgroundApp(target);
+                            return 0;
+                        }
+                    }
                 }
 
                 if (!core::DipRect{0.0f, 0.0f, flyout_size_dip_.width, flyout_size_dip_.height}.Contains(pt)) {
                     HideSystemFlyout();
+                }
+                return 0;
+            }
+
+            case WM_RBUTTONUP: {
+                if (flyout_mode_ == FlyoutMode::BackgroundApps) {
+                    const core::DipPoint raw = core::ToDip(core::PxPoint{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, sys_flyout_surface_.DpiScale());
+                    const core::DipPoint pt{raw.x - kPadShadow, raw.y - kPadShadow};
+                    POINT sp{};
+                    GetCursorPos(&sp);
+                    for (std::size_t i = 0; i < bg_apps_.size(); ++i) {
+                        if (bg_apps_[i].row_rect.Contains(pt)) {
+                            const auto target = bg_apps_[i].app;
+                            HideSystemFlyout();
+                            if (callbacks_.on_request_bg_app_menu) {
+                                callbacks_.on_request_bg_app_menu(target, {sp.x, sp.y});
+                            }
+                            return 0;
+                        }
+                    }
                 }
                 return 0;
             }

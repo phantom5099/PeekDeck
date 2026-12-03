@@ -57,11 +57,15 @@ public:
         HWND focus_hwnd) noexcept;
     static void SnapWindowAesthetic(HWND hwnd, WindowSnapSide side, float gap_dip = 12.0f) noexcept;
     static void ToggleMaximizeWindow(HWND hwnd) noexcept;
+    static void ToggleShowDesktop(DWORD exclude_pid = GetCurrentProcessId()) noexcept;
     [[nodiscard]] static bool TogglePinWindowTopmost(HWND hwnd) noexcept;
     static void CloseWindowGracefully(HWND hwnd) noexcept;
 
     [[nodiscard]] static bool IsForegroundFullscreenApp(DWORD ignore_pid = GetCurrentProcessId()) noexcept;
     [[nodiscard]] static bool HasMaximizedOrBottomOverlappingWindow(
+        int bottom_zone_px,
+        DWORD ignore_pid = GetCurrentProcessId()) noexcept;
+    [[nodiscard]] static bool IsImeCandidateOverlappingBottom(
         int bottom_zone_px,
         DWORD ignore_pid = GetCurrentProcessId()) noexcept;
 };

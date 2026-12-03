@@ -2,6 +2,8 @@
 
 #include "platform/desktop_host.hpp"
 #include "platform/encoding.hpp"
+#include "platform/system_controls.hpp"
+#include "platform/window_tracker.hpp"
 #include "platform/win32_raii.hpp"
 
 #include <windowsx.h>
@@ -25,6 +27,7 @@ constexpr float kRowHeight = 34.0f;
 constexpr float kSepHeight = 11.0f;
 constexpr float kMinMenuWidth = 248.0f;
 constexpr float kSubMenuWidth = 224.0f;
+constexpr UINT_PTR kTimerMenuWatch = 9101;
 
 D2D1_RECT_F ToD2D(core::DipRect r) noexcept {
     return D2D1::RectF(r.Left(), r.Top(), r.Right(), r.Bottom());
@@ -38,6 +41,7 @@ FrostedContextMenu::~FrostedContextMenu() {
         sub_panel_.hwnd = nullptr;
     }
     if (main_panel_.hwnd != nullptr && IsWindow(main_panel_.hwnd)) {
+        KillTimer(main_panel_.hwnd, kTimerMenuWatch);
         DestroyWindow(main_panel_.hwnd);
         main_panel_.hwnd = nullptr;
     }
@@ -184,18 +188,25 @@ void FrostedContextMenu::PositionAndShowPanel(MenuPanel& panel, core::PxPoint sc
     const float dpi = platform::DesktopHost::GetWindowDpiScale(panel.hwnd);
     panel.surface.SetDpiScale(dpi);
 
-    const core::PxRect work_px = platform::DesktopHost::GetPrimaryWorkAreaPx();
+    const core::PxRect work_px = platform::SystemControls::IsNativeTaskbarHidden()
+        ? platform::DesktopHost::GetPrimaryMonitorRectPx()
+        : platform::DesktopHost::GetPrimaryWorkAreaPx();
     const core::DipRect work_dip = core::ToDip(work_px, dpi);
     const core::DipPoint cursor_dip = core::ToDip(screen_pt, dpi);
 
     float card_x = cursor_dip.x;
     float card_y = cursor_dip.y;
+    // When right-clicking on the Bottom Dock / bottom edge, place the menu cleanly ABOVE the Dock!
+    if (!panel.is_submenu && cursor_dip.y > work_dip.Bottom() - 74.0f) {
+        card_y = std::min(cursor_dip.y, work_dip.Bottom() - 56.0f) - panel.card_size_dip.height - 8.0f;
+    }
     if (card_x + panel.card_size_dip.width > work_dip.Right() - 8.0f) {
         card_x = std::max(work_dip.Left() + 8.0f, cursor_dip.x - panel.card_size_dip.width);
     }
     if (card_y + panel.card_size_dip.height > work_dip.Bottom() - 8.0f) {
         card_y = std::max(work_dip.Top() + 8.0f, work_dip.Bottom() - panel.card_size_dip.height - 8.0f);
     }
+    card_y = std::max(work_dip.Top() + 8.0f, card_y);
 
     panel.screen_card_dip = {card_x, card_y, panel.card_size_dip.width, panel.card_size_dip.height};
 
@@ -207,6 +218,7 @@ void FrostedContextMenu::PositionAndShowPanel(MenuPanel& panel, core::PxPoint sc
     };
     const core::PxRect outer_px = core::ToPx(outer_dip, dpi);
 
+    // Show with SWP_NOACTIVATE so focus/UIPI bounces can never prematurely kill the menu!
     SetWindowPos(
         panel.hwnd,
         HWND_TOPMOST,
@@ -214,7 +226,7 @@ void FrostedContextMenu::PositionAndShowPanel(MenuPanel& panel, core::PxPoint sc
         outer_px.y,
         outer_px.width,
         outer_px.height,
-        SWP_SHOWWINDOW | (activate ? 0U : SWP_NOACTIVATE));
+        SWP_SHOWWINDOW | SWP_NOACTIVATE);
 
     (void)panel.surface.Resize({outer_px.width, outer_px.height});
     panel.surface.SetGlassCardRect(
@@ -227,14 +239,23 @@ void FrostedContextMenu::PositionAndShowPanel(MenuPanel& panel, core::PxPoint sc
     panel.dirty = true;
 
     if (activate) {
+        open_tick_ms_ = GetTickCount64();
+        prev_mouse_down_ =
+            (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+            (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 ||
+            (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
         panel.scale_spring.SnapTo(0.94f);
         panel.scale_spring.SetTarget(1.0f);
         panel.opacity_spring.SnapTo(0.0f);
         panel.opacity_spring.SetTarget(1.0f);
         const core::PxSize sz = panel.surface.SizePx();
         panel.surface.SetVisualTransform(0.94f, static_cast<float>(sz.width) * 0.5f, 18.0f, 0.0f);
-        SetForegroundWindow(panel.hwnd);
-        SetFocus(panel.hwnd);
+        platform::WindowTracker::ActivateWindow(panel.hwnd);
+        if (GetForegroundWindow() == panel.hwnd) {
+            SetFocus(panel.hwnd);
+        }
+        initial_fg_hwnd_ = GetForegroundWindow();
+        SetTimer(panel.hwnd, kTimerMenuWatch, 35, nullptr);
     } else {
         panel.scale_spring.SnapTo(1.0f);
         panel.opacity_spring.SnapTo(1.0f);
@@ -304,6 +325,7 @@ void FrostedContextMenu::Close() noexcept {
     main_panel_.scale_spring.SnapTo(1.0f);
     main_panel_.opacity_spring.SnapTo(0.0f);
     if (main_panel_.hwnd != nullptr) {
+        KillTimer(main_panel_.hwnd, kTimerMenuWatch);
         ShowWindow(main_panel_.hwnd, SW_HIDE);
     }
     if (was_visible && on_closed_) {
@@ -493,19 +515,52 @@ LRESULT FrostedContextMenu::HandlePanelMessage(MenuPanel& panel, UINT msg, WPARA
     try {
         switch (msg) {
             case WM_MOUSEACTIVATE:
-                if (panel.is_submenu) {
-                    return MA_NOACTIVATE;
+                // Never activate/bounce focus on click so menus invoked from WS_EX_NOACTIVATE Dock
+                // or over elevated windows stay 100% stable and dispatch clicks cleanly.
+                return MA_NOACTIVATE;
+
+            case WM_TIMER:
+                if (!panel.is_submenu && wp == kTimerMenuWatch && main_panel_.visible) {
+                    if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
+                        Close();
+                        return 0;
+                    }
+
+                    const bool cur_down =
+                        (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+                        (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 ||
+                        (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+                    if (cur_down && !prev_mouse_down_) {
+                        POINT pt{};
+                        if (GetCursorPos(&pt)) {
+                            const core::DipPoint p_dip =
+                                core::ToDip(core::PxPoint{pt.x, pt.y}, main_panel_.surface.DpiScale());
+                            const bool in_main = main_panel_.screen_card_dip.Contains(p_dip);
+                            const bool in_sub = sub_panel_.visible && sub_panel_.screen_card_dip.Contains(p_dip);
+                            if (!in_main && !in_sub) {
+                                Close();
+                                return 0;
+                            }
+                        }
+                    }
+                    prev_mouse_down_ = cur_down;
+
+                    const HWND cur_fg = GetForegroundWindow();
+                    const std::uint64_t elapsed = GetTickCount64() - open_tick_ms_;
+                    if (elapsed < 260ULL) {
+                        if (initial_fg_hwnd_ == nullptr && cur_fg != nullptr) {
+                            initial_fg_hwnd_ = cur_fg;
+                        }
+                    } else if (cur_fg != nullptr &&
+                               cur_fg != initial_fg_hwnd_ &&
+                               cur_fg != main_panel_.hwnd &&
+                               cur_fg != sub_panel_.hwnd) {
+                        Close();
+                        return 0;
+                    }
+                    return 0;
                 }
                 break;
-
-            case WM_ACTIVATE:
-                if (!panel.is_submenu && LOWORD(wp) == WA_INACTIVE) {
-                    HWND next_active = reinterpret_cast<HWND>(lp);
-                    if (next_active != sub_panel_.hwnd) {
-                        Close();
-                    }
-                }
-                return 0;
 
             case WM_KEYDOWN:
                 if (wp == VK_ESCAPE) {

@@ -1,5 +1,6 @@
 #include "core/shell_models.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <format>
@@ -177,6 +178,88 @@ std::vector<DockIconSlot> DockLayoutMath::ComputeMagnifiedSlots(
         slots.push_back(s);
     }
     return slots;
+}
+
+DockThumbnailStripLayout DockLayoutMath::ComputeThumbnailStripLayout(
+    const std::vector<PxSize>& source_sizes,
+    float max_strip_width_dip) noexcept {
+    DockThumbnailStripLayout out{};
+    if (source_sizes.empty()) {
+        return out;
+    }
+
+    constexpr float kStripPad = 8.0f;
+    constexpr float kCardGap = 8.0f;
+    constexpr float kHeaderH = 30.0f;
+    constexpr float kThumbInsetX = 6.0f;
+    constexpr float kThumbBottomPad = 6.0f;
+    constexpr float kThumbContentH = 118.0f;
+    constexpr float kCardH = kHeaderH + kThumbContentH + kThumbBottomPad; // 154 DIP
+    constexpr float kStripH = kCardH + kStripPad * 2.0f;                 // 170 DIP
+
+    const std::size_t n = source_sizes.size();
+    std::vector<float> card_widths(n, 196.0f);
+    float sum_cards_w = 0.0f;
+
+    for (std::size_t i = 0; i < n; ++i) {
+        const PxSize src = source_sizes[i];
+        const float aspect = (src.width > 0 && src.height > 0)
+            ? (static_cast<float>(src.width) / static_cast<float>(src.height))
+            : (16.0f / 10.0f);
+        const float thumb_w = std::clamp(kThumbContentH * aspect, 136.0f, 228.0f);
+        card_widths[i] = thumb_w + kThumbInsetX * 2.0f;
+        sum_cards_w += card_widths[i];
+    }
+
+    const float fixed_overhead = kStripPad * 2.0f + static_cast<float>(n - 1) * kCardGap;
+    const float max_cards_budget = std::max(120.0f, max_strip_width_dip - fixed_overhead);
+    if (sum_cards_w > max_cards_budget && sum_cards_w > 1.0f) {
+        const float compress = max_cards_budget / sum_cards_w;
+        sum_cards_w = 0.0f;
+        for (float& cw : card_widths) {
+            cw = std::max(108.0f, std::floor(cw * compress));
+            sum_cards_w += cw;
+        }
+    }
+
+    out.strip_size_dip = {fixed_overhead + sum_cards_w, kStripH};
+    out.cards.reserve(n);
+
+    float cur_x = kStripPad;
+    for (std::size_t i = 0; i < n; ++i) {
+        const float cw = card_widths[i];
+        DockThumbnailCardSlot slot{};
+        slot.card_rect = {cur_x, kStripPad, cw, kCardH};
+        slot.close_rect = {cur_x + cw - 26.0f, kStripPad + 4.0f, 22.0f, 22.0f};
+        slot.thumb_box_rect = {
+            cur_x + kThumbInsetX,
+            kStripPad + kHeaderH,
+            std::max(16.0f, cw - kThumbInsetX * 2.0f),
+            kThumbContentH,
+        };
+
+        const PxSize src = source_sizes[i];
+        if (src.width > 0 && src.height > 0) {
+            const float sc = std::min(
+                slot.thumb_box_rect.width / static_cast<float>(src.width),
+                slot.thumb_box_rect.height / static_cast<float>(src.height));
+            const float fw = std::max(4.0f, static_cast<float>(src.width) * sc);
+            const float fh = std::max(4.0f, static_cast<float>(src.height) * sc);
+            slot.fitted_thumb_rect = {
+                slot.thumb_box_rect.x + (slot.thumb_box_rect.width - fw) * 0.5f,
+                slot.thumb_box_rect.y + (slot.thumb_box_rect.height - fh) * 0.5f,
+                fw,
+                fh,
+            };
+        } else {
+            slot.fitted_thumb_rect = slot.thumb_box_rect;
+        }
+
+        out.cards.push_back(slot);
+        cur_x += cw + kCardGap;
+    }
+
+    return out;
 }
 
 } // namespace peek::core

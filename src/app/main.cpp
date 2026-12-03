@@ -1,5 +1,6 @@
 #include "core/log.hpp"
 #include "platform/desktop_host.hpp"
+#include "platform/dwm_thumbnail.hpp"
 #include "platform/encoding.hpp"
 #include "platform/shell_context_menu.hpp"
 #include "platform/system_controls.hpp"
@@ -36,7 +37,8 @@ std::wstring GetAppDataDir() {
 }
 
 LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ex_info) noexcept {
-    // CRITICAL FAIL-SAFE: Always restore native Windows desktop icons & taskbar before exiting!
+    // CRITICAL FAIL-SAFE: Always restore native Windows desktop icons, taskbar & DWM Peek state before exiting!
+    peek::platform::DwmLivePreviewSession::ForceDeactivateGlobal();
     peek::platform::DesktopHost::RestoreNativeIconsFailSafe();
     peek::platform::SystemControls::RestoreNativeTaskbarFailSafe();
 
@@ -206,6 +208,7 @@ struct ScopedOleInit {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmd_line, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     SetUnhandledExceptionFilter(&CrashFilter);
+    std::atexit(&peek::platform::DwmLivePreviewSession::ForceDeactivateGlobal);
     std::atexit(&peek::platform::DesktopHost::RestoreNativeIconsFailSafe);
     std::atexit(&peek::platform::SystemControls::RestoreNativeTaskbarFailSafe);
 

@@ -4,6 +4,7 @@
 #include "platform/encoding.hpp"
 #include "platform/shell_context_menu.hpp"
 #include "platform/win32_raii.hpp"
+#include "platform/window_tracker.hpp"
 
 #include <windowsx.h>
 
@@ -174,8 +175,10 @@ void PopupCardWindow::OpenForDeck(
     UpdateVisualTransform();
     (void)Render();
 
-    SetForegroundWindow(hwnd_);
-    SetFocus(hwnd_);
+    platform::WindowTracker::ActivateWindow(hwnd_);
+    if (GetForegroundWindow() == hwnd_) {
+        SetFocus(hwnd_);
+    }
 }
 
 void PopupCardWindow::RefreshDeck(const core::FolderDeck& deck, const IconAtlas& icons) {
@@ -184,8 +187,9 @@ void PopupCardWindow::RefreshDeck(const core::FolderDeck& deck, const IconAtlas&
     icons_ = &icons;
     hovered_item_.reset();
     const core::DipRect dummy_anchor = layout_.card_rect;
+    const float dpi = surface_.DpiScale();
     const core::PxRect work_px = platform::DesktopHost::GetPrimaryWorkAreaPx();
-    const core::DipRect work_dip = core::ToDip(work_px, surface_.DpiScale());
+    const core::DipRect work_dip = core::ToDip(work_px, dpi);
     layout_ = layout_engine_.ComputePopupLayout(active_deck_, dummy_anchor, work_dip);
     float content_bottom = layout_.header_rect.Bottom() + 16.0f;
     for (const auto& rc : layout_.item_rects) {
@@ -193,6 +197,28 @@ void PopupCardWindow::RefreshDeck(const core::FolderDeck& deck, const IconAtlas&
     }
     max_scroll_dip_ = std::max(0.0f, content_bottom - layout_.card_rect.height);
     scroll_offset_dip_ = std::clamp(scroll_offset_dip_, 0.0f, max_scroll_dip_);
+
+    const core::DipRect outer_dip{
+        layout_.card_rect.x - kShadowPadDip,
+        layout_.card_rect.y - kShadowPadDip,
+        layout_.card_rect.width + kShadowPadDip * 2.0f,
+        layout_.card_rect.height + kShadowPadDip * 2.0f,
+    };
+    const core::PxRect px_rect = core::ToPx(outer_dip, dpi);
+    SetWindowPos(
+        hwnd_,
+        nullptr,
+        px_rect.x,
+        px_rect.y,
+        px_rect.width,
+        px_rect.height,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    (void)surface_.Resize({px_rect.width, px_rect.height});
+    surface_.SetGlassCardRect(
+        {kShadowPadDip, kShadowPadDip, layout_.card_rect.width, layout_.card_rect.height},
+        24.0f);
+    UpdateVisualTransform();
+
     dirty_ = true;
     (void)Render();
 }

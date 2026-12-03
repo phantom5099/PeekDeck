@@ -22,6 +22,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -29,6 +30,7 @@ namespace peek::ui {
 
 inline constexpr UINT kWmIconsBatchReady = WM_APP + 120;
 inline constexpr UINT kWmDesktopFilesChanged = WM_APP + 121;
+inline constexpr UINT kWmFinishDeckRename = WM_APP + 122;
 
 struct PerfTelemetry {
     double last_desktop_render_ms{0.0};
@@ -115,13 +117,26 @@ private:
     void ShowBlankDesktopMenu(core::DipPoint click_dip) noexcept;
     void ShowStandaloneContextMenu(std::size_t standalone_idx) noexcept;
     void ShowDeckContextMenu(std::size_t deck_idx) noexcept;
+    void BeginInlineDeckRename(std::size_t deck_idx) noexcept;
+    void FinishInlineDeckRename(bool commit) noexcept;
+    static LRESULT CALLBACK RenameHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept;
+    static LRESULT CALLBACK RenameEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept;
     void ShowPopupItemContextMenu(std::size_t deck_idx, std::size_t item_idx, core::PxPoint screen_pt) noexcept;
     void ShowDockItemContextMenu(const DockItemContextInfo& info, core::PxPoint screen_pt) noexcept;
+    void ShowBackgroundAppContextMenu(const platform::BackgroundTrayApp& app, core::PxPoint screen_pt) noexcept;
     void ApplyIconScalePreset(int preset) noexcept;
     void SortStandaloneItems(int mode);
     void LoadShellConfig();
     void SaveShellConfig() const;
     void ApplyShellConfig();
+    void LoadFavoritesExtra();
+    void SaveFavoritesExtra() const;
+    [[nodiscard]] std::optional<std::size_t> FindFavoritesDeckIndex() const noexcept;
+    [[nodiscard]] std::size_t EnsureFavoritesDeckIndex();
+    [[nodiscard]] bool IsPathInFavoritesDeck(std::string_view launch_path_utf8) const noexcept;
+    void AddPathToFavoritesDeck(std::string_view launch_path_utf8, std::string_view preferred_label_utf8);
+    void RemovePathFromFavoritesDeck(std::string_view launch_path_utf8);
+    [[nodiscard]] static bool IsPathUnderDesktopDir(std::string_view launch_path_utf8);
 
     HINSTANCE instance_{nullptr};
     HWND hwnd_{nullptr};
@@ -132,8 +147,6 @@ private:
     bool ribbon_hotkey_ctrl_alt_tab_{false};
     bool hot_corner_timer_active_{false};
     bool shell_refresh_timer_active_{false};
-    bool hot_corner_armed_{true};
-    int hot_corner_dwell_ticks_{0};
     bool peek_mode_active_{true};
     int icon_size_preset_{1}; // 0=Small, 1=Medium, 2=Large
     core::ShellModulesConfig shell_cfg_{};
@@ -151,6 +164,7 @@ private:
 
     core::DesktopLayoutEngine layout_engine_{};
     core::DesktopWorkspace workspace_{};
+    std::vector<core::DockPinnedApp> favorites_extra_;
     std::vector<core::Spring1D> hover_springs_;
     IconAtlas icons_;
 
@@ -159,6 +173,15 @@ private:
     std::optional<InternalDragState> internal_drag_;
     std::optional<PopupOutDragGhost> popup_drag_ghost_;
     std::optional<core::DipPoint> external_drag_dip_;
+
+    // Inline 2x2 FolderDeck rename overlay (full Chinese IME support)
+    HWND rename_hwnd_{nullptr};
+    HWND rename_edit_hwnd_{nullptr};
+    WNDPROC orig_edit_proc_{nullptr};
+    HFONT rename_font_{nullptr};
+    HBRUSH rename_bg_brush_{nullptr};
+    std::optional<std::size_t> renaming_deck_idx_;
+    bool closing_rename_{false};
 
     core::Spring1D drag_lift_spring_{0.0f, {520.0f, 34.0f, 1.0f, 0.002f, 0.002f}};
     core::Spring1D drag_tilt_spring_{0.0f, {300.0f, 24.0f, 1.0f, 0.01f, 0.01f}};

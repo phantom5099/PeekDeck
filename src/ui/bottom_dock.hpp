@@ -27,14 +27,15 @@ struct DockItemContextInfo {
     std::string label_utf8;
     std::string launch_path_utf8;
     HWND primary_hwnd{nullptr};
-    bool is_pinned{false};
     bool is_running{false};
 };
 
 struct BottomDockCallbacks {
     std::function<void()> on_open_folder_stack;
+    std::function<void()> on_show_desktop;
     std::function<void()> on_toggle_desktop_mode;
     std::function<void(const DockItemContextInfo&, core::PxPoint)> on_request_item_menu;
+    std::function<void(const platform::BackgroundTrayApp&, core::PxPoint)> on_request_bg_app_menu;
 };
 
 class BottomDockBar {
@@ -53,16 +54,13 @@ public:
     void SetEnabled(bool enabled) noexcept;
     void SetSuppressed(bool suppressed) noexcept;
     void SetPeekDesktopActive(bool active) noexcept;
+    void SetContextMenuOpen(bool open) noexcept;
+    void SetFavoritesPopupOpen(bool open) noexcept;
     void RefreshState();
 
     // True macOS intelligent auto-hide: hides when any maximized/overlapping window exists,
     // and glides smoothly up the instant cursor touches the bottom screen edge.
     void UpdateAutoDodge(POINT cursor_px);
-
-    // Favorites / Pinned apps API
-    [[nodiscard]] bool IsPathPinned(std::string_view path_or_key_utf8) const noexcept;
-    void PinAppOrFile(std::string_view launch_path_utf8, std::string_view label_utf8);
-    void UnpinByKeyOrPath(std::string_view key_or_path_utf8);
 
     void HideSystemFlyout() noexcept;
     bool TickAnimation(float dt_seconds);
@@ -73,14 +71,16 @@ public:
 private:
     enum class FlyoutMode : std::uint8_t {
         None = 0,
-        QuickHub, // Wi-Fi / Bluetooth / Battery / CPU-RAM / Media / Volume / Brightness / Win+A
-        Calendar, // Interactive Monthly Calendar + Live Seconds Clock + Notifications (Win+N)
-        Power,    // Settings / TaskMgr / Snip / Native + Lock / Sleep / Restart / Shutdown
+        QuickHub,       // Wi-Fi / Bluetooth / Battery / CPU-RAM / Media / Volume / Brightness / Win+A
+        Calendar,       // Interactive Monthly Calendar + Live Seconds Clock + Notifications (Win+N)
+        Power,          // Settings / TaskMgr / Snip / Native + Lock / Sleep / Restart / Shutdown
+        BackgroundApps, // Liquid Glass background / tray-resident apps panel (open / quit / native ^)
     };
 
     enum class StatusZone : std::uint8_t {
         None = 0,
         ModeDot,
+        TrayOverflow,
         ClockDate,
         QuickCluster,
         PowerBtn,
@@ -92,8 +92,8 @@ private:
         std::string key_lower;
         std::string label_utf8;
         std::string launch_path_utf8;
-        std::vector<HWND> hwnds;
-        bool is_pinned{false};
+        std::vector<HWND> hwnds; // Stable window order (never reshuffled by Z-order!)
+        HWND mru_hwnd{nullptr};  // Most recently active window in Z-order
         bool is_active{false};
         platform::ComPtr<ID2D1Bitmap1> icon_bmp;
     };
@@ -109,8 +109,6 @@ private:
     LRESULT HandleSysFlyoutMessage(UINT msg, WPARAM wp, LPARAM lp) noexcept;
 
     [[nodiscard]] core::Status EnsureResources();
-    void LoadPins();
-    void SavePins() const;
     void UpdateVisibility() noexcept;
     void RepositionWindows();
 
@@ -123,7 +121,9 @@ private:
 
     void RenderDock();
     void RenderStatus();
-    void ShowHoverPreviewFor(std::size_t entry_idx);
+    void ShowHoverPreviewFor(std::size_t entry_idx, bool pinned_by_click = false);
+    void ReflowAndPositionPreviewStrip();
+    void ClosePreviewCardAt(std::size_t card_idx);
     void HideHoverPreview() noexcept;
     void RenderPreview();
 
@@ -132,6 +132,7 @@ private:
     void RenderQuickHubFlyout(ID2D1DeviceContext* dc, float w, float h);
     void RenderCalendarFlyout(ID2D1DeviceContext* dc, float w, float h);
     void RenderPowerFlyout(ID2D1DeviceContext* dc, float w, float h);
+    void RenderBackgroundAppsFlyout(ID2D1DeviceContext* dc, float w, float h);
     void ApplySliderAt(DragSlider slider, float local_x_dip);
 
     [[nodiscard]] StatusZone HitTestStatusZone(core::DipPoint pt) const noexcept;
@@ -158,11 +159,14 @@ private:
     bool suppressed_{false};
     bool auto_dodged_{false};
     bool edge_revealed_{false};
+    int edge_dwell_ticks_{0};
+    int undodge_clear_ticks_{0};
     int hide_grace_ticks_{0};
     bool visible_{false};
     bool peek_desktop_active_{true};
+    bool context_menu_open_{false};
+    bool favorites_popup_open_{false};
 
-    std::vector<core::DockPinnedApp> pinned_apps_;
     std::vector<DockEntry> entries_;
     std::vector<core::DockIconSlot> icon_slots_;
     core::DipRect folder_btn_rect_{};
@@ -171,6 +175,7 @@ private:
 
     // Interactive zones inside Bottom-Right Status Capsule
     core::DipRect st_mode_rect_{};
+    core::DipRect st_tray_rect_{};
     core::DipRect st_clock_rect_{};
     core::DipRect st_quick_rect_{};
     core::DipRect st_power_rect_{};
@@ -182,12 +187,29 @@ private:
     bool hover_folder_btn_{false};
     bool status_hovering_{false};
 
-    // Live DWM hover preview card state
+    // Live DWM multi-window hover preview strip & Windows 11 Aero Peek state
+    struct PreviewCardItem {
+        HWND hwnd{nullptr};
+        std::string title_utf8;
+        bool is_active_foreground{false};
+        platform::DwmThumbnail thumb;
+        core::PxSize source_size_px{};
+        core::DipRect card_rect{};
+        core::DipRect close_rect{};
+        core::DipRect thumb_box_rect{};
+        core::DipRect fitted_thumb_rect{};
+    };
     bool preview_visible_{false};
-    HWND preview_target_hwnd_{nullptr};
-    std::string preview_title_utf8_;
-    platform::DwmThumbnail preview_thumb_;
+    bool preview_pinned_by_click_{false};
+    bool preview_prev_mouse_down_{false};
+    std::optional<std::size_t> preview_entry_idx_;
+    std::vector<PreviewCardItem> preview_items_;
+    core::DipSize preview_strip_dip_{252.0f, 170.0f};
+    core::DipRect preview_screen_card_dip_{};
+    std::optional<std::size_t> hovered_preview_card_;
     bool preview_close_hover_{false};
+    HWND pending_peek_hwnd_{nullptr};
+    platform::DwmLivePreviewSession live_peek_;
 
     // Unified Zone-Aware Liquid Glass Flyout (QuickHub / Calendar / Power)
     FlyoutMode flyout_mode_{FlyoutMode::None};
@@ -225,6 +247,22 @@ private:
     bool hov_cal_next_{false};
     bool hov_cal_today_{false};
     bool hov_cal_notif_{false};
+
+    // Background / Tray apps flyout state & rects
+    struct BgAppRow {
+        platform::BackgroundTrayApp app;
+        platform::ComPtr<ID2D1Bitmap1> icon_bmp;
+        core::DipRect row_rect{};
+        core::DipRect close_rect{};
+    };
+    std::vector<BgAppRow> bg_apps_;
+    std::optional<std::size_t> hov_bg_row_;
+    std::optional<std::size_t> hov_bg_close_;
+    std::optional<std::size_t> armed_bg_kill_;
+    core::DipRect bg_native_tray_rect_{};
+    core::DipRect bg_settings_rect_{};
+    bool hov_bg_native_tray_{false};
+    bool hov_bg_settings_{false};
 
     platform::SystemTelemetrySnapshot telemetry_{};
     platform::MediaSessionSnapshot media_{};

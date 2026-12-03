@@ -52,6 +52,8 @@ target_link_libraries(peek_platform
         wlanapi
         wbemuuid
         oleaut32
+        uiautomationcore
+        version
         windowsapp
 )
 peek_apply_compiler_settings(peek_platform)

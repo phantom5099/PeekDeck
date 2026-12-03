@@ -282,11 +282,59 @@ void WindowTracker::ActivateWindow(HWND hwnd) noexcept {
     }
 
     BringWindowToTop(hwnd);
-    SetForegroundWindow(hwnd);
-    SetActiveWindow(hwnd);
+    if (SetForegroundWindow(hwnd) != FALSE || GetForegroundWindow() == hwnd) {
+        SetActiveWindow(hwnd);
+    }
 
     if (attached_target) AttachThreadInput(cur_tid, target_tid, FALSE);
     if (attached_fg) AttachThreadInput(cur_tid, fg_tid, FALSE);
+}
+
+void WindowTracker::ToggleShowDesktop(DWORD exclude_pid) noexcept {
+    static std::vector<HWND> s_saved_z_order;
+
+    struct CollectCtx {
+        DWORD exclude_pid;
+        std::vector<HWND> visible_hwnds;
+    } ctx{exclude_pid, {}};
+
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<CollectCtx*>(lp);
+            if (!IsUserAltTabWindow(hwnd, c->exclude_pid) || IsIconic(hwnd)) {
+                return TRUE;
+            }
+            c->visible_hwnds.push_back(hwnd);
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+
+    if (!ctx.visible_hwnds.empty()) {
+        s_saved_z_order = std::move(ctx.visible_hwnds);
+        for (HWND h : s_saved_z_order) {
+            if (IsWindow(h) && !IsIconic(h)) {
+                ShowWindow(h, SW_SHOWMINNOACTIVE);
+            }
+        }
+        return;
+    }
+
+    if (!s_saved_z_order.empty()) {
+        HWND top_focus = nullptr;
+        for (auto it = s_saved_z_order.rbegin(); it != s_saved_z_order.rend(); ++it) {
+            HWND h = *it;
+            if (h != nullptr && IsWindow(h)) {
+                if (IsIconic(h)) {
+                    ShowWindow(h, SW_RESTORE);
+                }
+                top_focus = h;
+            }
+        }
+        s_saved_z_order.clear();
+        if (top_focus != nullptr) {
+            ActivateWindow(top_focus);
+        }
+    }
 }
 
 void WindowTracker::ApplyWorkflowSwitch(
@@ -419,13 +467,21 @@ bool WindowTracker::IsForegroundFullscreenApp(DWORD ignore_pid) noexcept {
     if (SUCCEEDED(SHQueryUserNotificationState(&state))) {
         // NOTE: Never treat QUNS_BUSY as fullscreen; Windows 11 reports QUNS_BUSY during normal
         // desktop usage whenever taskbar is hidden or Focus Assist is active.
-        if (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE) {
+        if (state == QUNS_RUNNING_D3D_FULL_SCREEN ||
+            state == QUNS_PRESENTATION_MODE ||
+            state == QUNS_APP) {
             return true;
         }
     }
 
-    const HWND fg = GetForegroundWindow();
-    if (fg == nullptr || !IsWindowVisible(fg) || IsIconic(fg)) {
+    HWND fg = GetForegroundWindow();
+    if (fg == nullptr) {
+        return false;
+    }
+    if (HWND root = GetAncestor(fg, GA_ROOT); root != nullptr && IsWindow(root)) {
+        fg = root;
+    }
+    if (!IsWindowVisible(fg) || IsIconic(fg)) {
         return false;
     }
     DWORD pid = 0;
@@ -440,34 +496,69 @@ bool WindowTracker::IsForegroundFullscreenApp(DWORD ignore_pid) noexcept {
         return false;
     }
 
-    // A normal maximized app window with a caption bar is maximized, not exclusive fullscreen.
-    const LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
-    if (IsZoomed(fg) && (style & WS_CAPTION) == WS_CAPTION) {
+    const HMONITOR primary_mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    const HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    if (mon != primary_mon) {
         return false;
     }
 
-    HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    // Standard maximized desktop apps (Chrome, Edge, VS Code, Explorer, etc.) have WS_MAXIMIZE
+    // with a resizable thick frame & maximize box (not WS_POPUP). Keep bottom-edge reveal enabled
+    // for those, while treating borderless / popup / non-maximized full-monitor windows (99% of
+    // DX11/DX12/Vulkan/Unity/UE5 fullscreen games, F11 apps, and fullscreen video) as true fullscreen!
+    const LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
+    if (IsZoomed(fg) &&
+        (style & WS_POPUP) == 0 &&
+        (style & WS_THICKFRAME) != 0 &&
+        (style & WS_MAXIMIZEBOX) != 0) {
+        return false;
+    }
+
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(mon, &mi)) {
         return false;
     }
-    RECT rc{};
-    if (!GetWindowRect(fg, &rc)) {
-        return false;
+
+    const RECT vis = GetVisualBounds(fg);
+    if (vis.left <= mi.rcMonitor.left + 2 &&
+        vis.top <= mi.rcMonitor.top + 2 &&
+        vis.right >= mi.rcMonitor.right - 2 &&
+        vis.bottom >= mi.rcMonitor.bottom - 2) {
+        return true;
     }
-    return rc.left <= mi.rcMonitor.left &&
-           rc.top <= mi.rcMonitor.top &&
-           rc.right >= mi.rcMonitor.right &&
-           rc.bottom >= mi.rcMonitor.bottom;
+
+    // Also catch SDL2 / GLFW / Unity fullscreen windows that push WS_CAPTION off-screen while
+    // stretching their client area across the entire monitor.
+    RECT cli{};
+    if (GetClientRect(fg, &cli)) {
+        POINT tl{cli.left, cli.top};
+        POINT br{cli.right, cli.bottom};
+        ClientToScreen(fg, &tl);
+        ClientToScreen(fg, &br);
+        if (tl.x <= mi.rcMonitor.left + 2 &&
+            tl.y <= mi.rcMonitor.top + 2 &&
+            br.x >= mi.rcMonitor.right - 2 &&
+            br.y >= mi.rcMonitor.bottom - 2) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool WindowTracker::HasMaximizedOrBottomOverlappingWindow(
     int /*bottom_zone_px*/,
     DWORD ignore_pid) noexcept {
-    const HWND fg = GetForegroundWindow();
+    HWND fg = GetForegroundWindow();
     if (fg == nullptr || !IsWindowVisible(fg) || IsIconic(fg)) {
         return false;
+    }
+
+    // Trace owned popups / dialogs / menus back to their root owner window so opening a dialog
+    // or context menu inside a maximized app does NOT falsely pop up the Bottom Dock.
+    if (HWND root = GetAncestor(fg, GA_ROOTOWNER);
+        root != nullptr && IsWindow(root) && IsWindowVisible(root) && !IsIconic(root)) {
+        fg = root;
     }
 
     DWORD pid = 0;
@@ -503,6 +594,108 @@ bool WindowTracker::HasMaximizedOrBottomOverlappingWindow(
            rc.top <= mon.y + 4 &&
            rc.right >= mon_right - 4 &&
            rc.bottom >= mon_bottom - 4;
+}
+
+bool WindowTracker::IsImeCandidateOverlappingBottom(
+    int bottom_zone_px,
+    DWORD ignore_pid) noexcept {
+    const core::PxRect mon = DesktopHost::GetPrimaryMonitorRectPx();
+    const int mon_right = mon.x + mon.width;
+    const int mon_bottom = mon.y + mon.height;
+    const int threshold_y = mon_bottom - std::max(40, bottom_zone_px);
+
+    // Walk ALL top-level windows across all Win32 Z-order bands (including ZBID_IMMERSIVE_IHM
+    // used by Windows 11 TextInputHost, plus ZBID_DESKTOP used by Sogou / WeType / Weasel).
+    HWND hwnd = nullptr;
+    while ((hwnd = FindWindowExW(nullptr, hwnd, nullptr, nullptr)) != nullptr) {
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || IsWindowCloaked(hwnd)) {
+            continue;
+        }
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == 0 || pid == ignore_pid) {
+            continue;
+        }
+
+        RECT rc{};
+        if (!GetWindowRect(hwnd, &rc)) {
+            continue;
+        }
+        const int w = rc.right - rc.left;
+        const int h = rc.bottom - rc.top;
+        // Active IME candidate bars are compact horizontal popups (never full-screen hosts or tiny 1x1 stubs)
+        if (w < 60 || h < 20 || h > 240 || w > mon.width - 40) {
+            continue;
+        }
+        if (rc.bottom <= threshold_y || rc.top >= mon_bottom ||
+            rc.right <= mon.x || rc.left >= mon_right) {
+            continue;
+        }
+
+        wchar_t cls_buf[96]{};
+        const int clen = GetClassNameW(hwnd, cls_buf, static_cast<int>(std::size(cls_buf)));
+        std::wstring cls_lower(cls_buf, clen > 0 ? static_cast<std::size_t>(clen) : 0);
+        for (wchar_t& ch : cls_lower) {
+            if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+
+        // Ignore desktop/taskbar/menus/tooltips AND permanent floating IME status/language bars (e.g. SoPY_status)
+        if (cls_lower == L"progman" ||
+            cls_lower == L"workerw" ||
+            cls_lower == L"shell_traywnd" ||
+            cls_lower == L"shell_secondarytraywnd" ||
+            cls_lower == L"#32768" ||
+            cls_lower == L"tooltips_class32" ||
+            cls_lower == L"ime" ||
+            cls_lower == L"msctfime ui" ||
+            cls_lower == L"toplevelwindowforoverflowxamlisland" ||
+            cls_lower.find(L"status") != std::wstring::npos ||
+            cls_lower.find(L"toolbar") != std::wstring::npos ||
+            cls_lower.find(L"langbar") != std::wstring::npos ||
+            cls_lower.find(L"cicero") != std::wstring::npos) {
+            continue;
+        }
+
+        const ULONG_PTR cls_style = GetClassLongPtrW(hwnd, GCL_STYLE);
+        const bool has_cs_ime = (cls_style & CS_IME) != 0;
+        const bool is_ime_class =
+            cls_lower.find(L"sopy") != std::wstring::npos ||
+            cls_lower.find(L"sogou") != std::wstring::npos ||
+            cls_lower.find(L"cand") != std::wstring::npos ||
+            cls_lower.find(L"comp") != std::wstring::npos ||
+            cls_lower.find(L"wetype") != std::wstring::npos ||
+            cls_lower.find(L"weasel") != std::wstring::npos ||
+            cls_lower.find(L"pinyin") != std::wstring::npos ||
+            cls_lower.find(L"baidu") != std::wstring::npos ||
+            cls_lower.find(L"qqpy") != std::wstring::npos ||
+            cls_lower.find(L"ifly") != std::wstring::npos ||
+            cls_lower.find(L"huayu") != std::wstring::npos ||
+            cls_lower.find(L"rime") != std::wstring::npos ||
+            cls_lower.find(L"inputsite") != std::wstring::npos;
+
+        if (has_cs_ime || is_ime_class) {
+            return true;
+        }
+
+        // Also check process image name for out-of-process IMEs (Win11 TextInputHost / ChsIME / WeType / Weasel)
+        std::wstring exe_lower = QueryExePathForPid(pid);
+        for (wchar_t& ch : exe_lower) {
+            if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+        if (exe_lower.find(L"textinputhost.exe") != std::wstring::npos ||
+            exe_lower.find(L"chsime.exe") != std::wstring::npos ||
+            exe_lower.find(L"sogou") != std::wstring::npos ||
+            exe_lower.find(L"wetype") != std::wstring::npos ||
+            exe_lower.find(L"weasel") != std::wstring::npos ||
+            exe_lower.find(L"baidupinyin") != std::wstring::npos ||
+            exe_lower.find(L"qqpy") != std::wstring::npos ||
+            exe_lower.find(L"iflyime") != std::wstring::npos ||
+            exe_lower.find(L"huayupy") != std::wstring::npos) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 } // namespace peek::platform
