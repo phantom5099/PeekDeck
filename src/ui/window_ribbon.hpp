@@ -69,6 +69,12 @@ private:
         MoveCardToWorkflow,
     };
 
+    enum class CardDropTargetKind : std::uint8_t {
+        None = 0,
+        WorkflowIndex,
+        CreateNewWorkflow,
+    };
+
     static LRESULT CALLBACK WndProcStatic(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept;
     LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noexcept;
 
@@ -84,6 +90,10 @@ private:
     void AddNewWorkflow();
     void DeleteWorkflow(std::size_t wf_idx);
     void MoveWindowCardToWorkflow(std::size_t entry_idx, std::size_t target_wf_idx);
+    void UpdateCardDropTarget(core::DipPoint pt) noexcept;
+    [[nodiscard]] core::DipRect DragGhostCardRect() const noexcept;
+    [[nodiscard]] core::DipRect DragGhostPreviewRect() const noexcept;
+    void CloseAndSyncWorkflowIfChanged() noexcept;
 
     void SelectSlot(std::size_t slot, bool animate_scroll) noexcept;
     void StepSelection(int delta) noexcept;
@@ -147,11 +157,14 @@ private:
     float drag_start_scroll_h_{0.0f};
     float drag_start_scroll_v_{0.0f};
     std::optional<std::size_t> drag_card_entry_idx_;
+    std::size_t drag_origin_wf_{0};
+    CardDropTargetKind drag_drop_kind_{CardDropTargetKind::None};
     std::optional<std::size_t> drag_drop_wf_target_;
 
     bool visible_{false};
     bool closing_{false};
     bool dirty_{false};
+    bool workflow_state_changed_{false};
     bool suppress_deactivate_close_{false};
     double last_render_ms_{0.0};
 

@@ -24,7 +24,8 @@ enum class CardQuickAction : std::uint8_t {
     ToggleMaximize = 3,
     TogglePin = 4,
     Close = 5,
-    MoveNextWorkflow = 6,
+    MoveUpWorkflow = 6,   // Move card to upper workflow (workflow_index - 1)
+    MoveDownWorkflow = 7, // Move card to lower workflow (workflow_index + 1)
 };
 
 struct WindowCardEntry {
@@ -82,7 +83,8 @@ struct RibbonCardGeometry {
     DipRect card_rect{};
     DipRect header_rect{};
     DipRect preview_rect{};
-    std::array<DipRect, 6> action_rects{}; // 0..4: SnapL, SnapR, Max, Pin, Close; 5: MoveNextWorkflow (leftmost)
+    // 0..4: SnapL, SnapR, Max, Pin, Close; 5: MoveUpWorkflow (↑); 6: MoveDownWorkflow (↓)
+    std::array<DipRect, 7> action_rects{};
     float focus_weight{0.0f};
     float row_focus_weight{1.0f};
     float opacity{1.0f};

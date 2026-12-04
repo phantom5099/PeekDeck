@@ -293,9 +293,16 @@ void RibbonLayoutEngine::PopulateCardSubRects(RibbonCardGeometry& card) noexcept
             static_cast<float>(from_right) * (kActionBtnSizeDip + kActionBtnGapDip);
         card.action_rects[i] = {bx, btn_y, kActionBtnSizeDip, kActionBtnSizeDip};
     }
-    // Index 5: MoveNextWorkflow button placed immediately to the left of SnapLeft
+    // Index 6: MoveDownWorkflow (↓) placed to the left of SnapLeft with an 8 DIP group gap
+    card.action_rects[6] = {
+        card.action_rects[0].x - (kActionBtnSizeDip + 8.0f),
+        btn_y,
+        kActionBtnSizeDip,
+        kActionBtnSizeDip,
+    };
+    // Index 5: MoveUpWorkflow (↑) placed immediately to the left of MoveDownWorkflow
     card.action_rects[5] = {
-        card.action_rects[0].x - (kActionBtnSizeDip + kActionBtnGapDip),
+        card.action_rects[6].x - (kActionBtnSizeDip + kActionBtnGapDip),
         btn_y,
         kActionBtnSizeDip,
         kActionBtnSizeDip,
@@ -553,8 +560,13 @@ CardQuickAction RibbonLayoutEngine::HitTestQuickAction(
     const RibbonCardGeometry& card,
     DipPoint pt,
     bool include_move_workflow) noexcept {
-    if (include_move_workflow && card.action_rects[5].Contains(pt)) {
-        return CardQuickAction::MoveNextWorkflow;
+    if (include_move_workflow) {
+        if (card.action_rects[5].Contains(pt)) {
+            return CardQuickAction::MoveUpWorkflow;
+        }
+        if (card.action_rects[6].Contains(pt)) {
+            return CardQuickAction::MoveDownWorkflow;
+        }
     }
     static constexpr std::array<CardQuickAction, 5> kActions = {
         CardQuickAction::SnapLeft,

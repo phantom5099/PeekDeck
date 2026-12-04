@@ -169,6 +169,14 @@ void TestRibbonLayoutAndClipping() {
     EXPECT_TRUE(
         RibbonLayoutEngine::HitTestQuickAction(cards[1], cards[1].action_rects[4].Center()) ==
         CardQuickAction::Close);
+    EXPECT_TRUE(
+        RibbonLayoutEngine::HitTestQuickAction(cards[1], cards[1].action_rects[5].Center(), true) ==
+        CardQuickAction::MoveUpWorkflow);
+    EXPECT_TRUE(
+        RibbonLayoutEngine::HitTestQuickAction(cards[1], cards[1].action_rects[6].Center(), true) ==
+        CardQuickAction::MoveDownWorkflow);
+    EXPECT_TRUE(cards[1].action_rects[5].Right() < cards[1].action_rects[6].Left());
+    EXPECT_TRUE(cards[1].action_rects[6].Right() < cards[1].action_rects[0].Left());
 
     const auto grid = RibbonLayoutEngine::ComputeGridLayout(vp, entries, all, true);
     EXPECT_TRUE(grid.size() == 4);

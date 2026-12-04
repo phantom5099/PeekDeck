@@ -117,6 +117,7 @@ core::Status WindowRibbonOverview::Create(HINSTANCE instance, render::GraphicsDe
 
     PEEK_TRY(surface_.Bind(*gfx_, hwnd_, {std::max(640, screen_px.width), std::max(400, screen_px.height)}));
     PEEK_TRY(EnsureResources());
+    platform::DwmThumbnail::SetExcludedFromPeek(hwnd_, true);
 
     ShowWindow(hwnd_, SW_HIDE);
     visible_ = false;
@@ -337,8 +338,15 @@ void WindowRibbonOverview::SyncThumbnails() noexcept {
         std::max(0, vp_px.height - 16));
     const core::PxSize clipped_vp{vp_px.width, vp_px.height - top_clip_px};
 
+    const bool dragging_card =
+        (drag_axis_ == DragAxis::MoveCardToWorkflow && drag_card_entry_idx_.has_value());
+
     for (const auto& g : card_geoms_) {
         if (!g.visible || g.entry_index >= slots_.size()) {
+            continue;
+        }
+        // When lifting a card to drag across workflows, route its live DWM thumbnail to the floating ghost!
+        if (dragging_card && g.entry_index == *drag_card_entry_idx_) {
             continue;
         }
         auto& slot = slots_[g.entry_index];
@@ -367,6 +375,26 @@ void WindowRibbonOverview::SyncThumbnails() noexcept {
         const auto opacity_u8 = static_cast<std::uint8_t>(std::lround(alpha * 255.0f));
         slot.thumb.Update(clipped.dest_px, clipped.src_px, opacity_u8, opacity_u8 > 4U);
         shown[g.entry_index] = true;
+    }
+
+    // Mount the grabbed window's live GPU DWM thumbnail directly inside the floating cursor ghost card!
+    if (dragging_card && *drag_card_entry_idx_ < slots_.size()) {
+        auto& dslot = slots_[*drag_card_entry_idx_];
+        if (dslot.thumb.IsValid()) {
+            if (dslot.source_px.width <= 0 || dslot.source_px.height <= 0) {
+                dslot.source_px = dslot.thumb.QuerySourceSize();
+            }
+            if (dslot.source_px.width > 0 && dslot.source_px.height > 0) {
+                const core::PxRect ghost_px = core::ToPx(DragGhostPreviewRect(), dpi);
+                const core::ClippedThumbRects gclip =
+                    core::RibbonLayoutEngine::ComputeClippedThumbnailRects(ghost_px, vp_px, dslot.source_px);
+                if (gclip.visible) {
+                    const auto ghost_op = static_cast<std::uint8_t>(std::lround(std::clamp(0.95f * open_alpha, 0.0f, 1.0f) * 255.0f));
+                    dslot.thumb.Update(gclip.dest_px, gclip.src_px, ghost_op, ghost_op > 4U);
+                    shown[*drag_card_entry_idx_] = true;
+                }
+            }
+        }
     }
 
     for (std::size_t i = 0; i < slots_.size(); ++i) {
@@ -420,7 +448,10 @@ void WindowRibbonOverview::Open() {
     pointer_down_ = false;
     drag_axis_ = DragAxis::None;
     drag_card_entry_idx_.reset();
+    drag_origin_wf_ = 0;
+    drag_drop_kind_ = CardDropTargetKind::None;
     drag_drop_wf_target_.reset();
+    workflow_state_changed_ = false;
     wheel_accum_ = 0;
     last_wheel_tick_ms_ = 0;
     last_step_tick_ms_ = 0;
@@ -473,7 +504,9 @@ void WindowRibbonOverview::Close() noexcept {
     pointer_down_ = false;
     drag_axis_ = DragAxis::None;
     drag_card_entry_idx_.reset();
+    drag_drop_kind_ = CardDropTargetKind::None;
     drag_drop_wf_target_.reset();
+    workflow_state_changed_ = false;
     visible_ = false;
     closing_ = false;
     open_spring_.SnapTo(0.0f);
@@ -508,6 +541,9 @@ bool WindowRibbonOverview::TickAnimation(float dt_seconds) {
             workflows_.Workflows()[active_wf].scroll_pos = scroll_spring_.Value();
         }
         RecomputeCardGeometries();
+        if (drag_axis_ == DragAxis::MoveCardToWorkflow && v_moved) {
+            UpdateCardDropTarget(drag_curr_dip_);
+        }
         (void)Render();
     }
     return h_moved || v_moved || o_moved;
@@ -629,6 +665,130 @@ std::optional<std::size_t> WindowRibbonOverview::HitTestVerticalWorkflowDot(core
     return std::nullopt;
 }
 
+core::DipRect WindowRibbonOverview::DragGhostCardRect() const noexcept {
+    constexpr float kGhostW = 264.0f;
+    constexpr float kGhostH = 158.0f;
+    const core::DipSize vp = core::ToDip(surface_.SizePx(), surface_.DpiScale());
+    const float gx = std::clamp(drag_curr_dip_.x - kGhostW * 0.5f, 8.0f, std::max(8.0f, vp.width - kGhostW - 8.0f));
+    const float gy = std::clamp(drag_curr_dip_.y - 48.0f, 6.0f, std::max(6.0f, vp.height - kGhostH - 6.0f));
+    return {gx, gy, kGhostW, kGhostH};
+}
+
+core::DipRect WindowRibbonOverview::DragGhostPreviewRect() const noexcept {
+    const core::DipRect rc = DragGhostCardRect();
+    return {rc.x + 8.0f, rc.y + 32.0f, rc.width - 16.0f, rc.height - 62.0f};
+}
+
+void WindowRibbonOverview::UpdateCardDropTarget(core::DipPoint pt) noexcept {
+    drag_drop_kind_ = CardDropTargetKind::None;
+    drag_drop_wf_target_.reset();
+
+    core::DipRect bar{};
+    std::vector<WorkflowTabLayout> tabs;
+    core::DipRect add_btn{};
+    core::DipRect search_btn{};
+    core::DipRect mode_btn{};
+    ComputeTopBarLayout(bar, tabs, add_btn, search_btn, mode_btn);
+
+    // 1. Top "+" Add Workflow button -> auto-creates new workflow & moves card in!
+    if (add_btn.width > 1.0f && workflows_.Count() < kMaxWorkflows) {
+        const core::DipRect add_hit{add_btn.x - 4.0f, add_btn.y - 4.0f, add_btn.width + 8.0f, add_btn.height + 8.0f};
+        if (add_hit.Contains(pt)) {
+            drag_drop_kind_ = CardDropTargetKind::CreateNewWorkflow;
+            return;
+        }
+    }
+
+    // 2. Top Workflow Tabs
+    for (const auto& tl : tabs) {
+        if (tl.tab_rect.Contains(pt)) {
+            if (tl.workflow_index != drag_origin_wf_) {
+                drag_drop_kind_ = CardDropTargetKind::WorkflowIndex;
+                drag_drop_wf_target_ = tl.workflow_index;
+            }
+            return;
+        }
+    }
+
+    // 3. Right-edge vertical workflow indicator dots
+    if (const auto vdot = HitTestVerticalWorkflowDot(pt); vdot.has_value()) {
+        if (*vdot != drag_origin_wf_) {
+            drag_drop_kind_ = CardDropTargetKind::WorkflowIndex;
+            drag_drop_wf_target_ = *vdot;
+        }
+        return;
+    }
+
+    // 4. Workflow rows in main viewport (peeking upper/lower rows OR active row switched via mouse wheel!)
+    const float top_clip_dip = filter_bar_visible_
+        ? (kFilterPillYDip + kFilterPillHeightDip + 6.0f)
+        : (kTopBarYDip + kTopBarHeightDip + 6.0f);
+    if (pt.y <= top_clip_dip || workflows_.Count() < 2) {
+        return;
+    }
+
+    if (view_mode_ == core::OverviewViewMode::Grid) {
+        const std::size_t active_wf = workflows_.ActiveIndex();
+        if (active_wf != drag_origin_wf_) {
+            drag_drop_kind_ = CardDropTargetKind::WorkflowIndex;
+            drag_drop_wf_target_ = active_wf;
+        }
+        return;
+    }
+
+    const core::DipSize vp = core::ToDip(surface_.SizePx(), surface_.DpiScale());
+    const float top_offset = filter_bar_visible_ ? 128.0f : 86.0f;
+    const float band_h = std::max(180.0f, vp.height - top_offset - 56.0f);
+    const float active_cy = top_offset + band_h * 0.5f;
+    const float row_step_y = core::RibbonLayoutEngine::RibbonRowStepHeightDip(vp, filter_bar_visible_);
+    const float wf_scroll = workflow_scroll_spring_.Value();
+
+    std::optional<std::size_t> best_wf;
+    float best_dist = 1e9f;
+    for (std::size_t wf_i = 0; wf_i < workflows_.Count(); ++wf_i) {
+        const float row_delta = static_cast<float>(wf_i) - wf_scroll;
+        if (std::fabs(row_delta) > 1.30f) {
+            continue;
+        }
+        const float row_cy = active_cy + row_delta * row_step_y;
+        const float dist = std::fabs(pt.y - row_cy);
+        if (dist < best_dist) {
+            best_dist = dist;
+            best_wf = wf_i;
+        }
+    }
+
+    if (best_wf.has_value() && *best_wf != drag_origin_wf_) {
+        drag_drop_kind_ = CardDropTargetKind::WorkflowIndex;
+        drag_drop_wf_target_ = *best_wf;
+    }
+}
+
+void WindowRibbonOverview::CloseAndSyncWorkflowIfChanged() noexcept {
+    if (!visible_) {
+        return;
+    }
+    const bool apply_switch = workflow_state_changed_ && (workflows_.Count() >= 2);
+    const std::size_t active_wf = workflows_.ActiveIndex();
+    std::vector<HWND> active_hwnds;
+    std::vector<HWND> other_hwnds;
+    if (apply_switch) {
+        for (const auto& s : slots_) {
+            const auto owner = workflows_.FindWorkflowForWindow(
+                static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(s.info.hwnd)));
+            if (owner.has_value() && *owner == active_wf) {
+                active_hwnds.push_back(s.info.hwnd);
+            } else {
+                other_hwnds.push_back(s.info.hwnd);
+            }
+        }
+    }
+    Close();
+    if (apply_switch) {
+        platform::WindowTracker::ApplyWorkflowSwitch(active_hwnds, other_hwnds, nullptr);
+    }
+}
+
 core::Status WindowRibbonOverview::Render() {
     if (!visible_) {
         return {};
@@ -659,7 +819,39 @@ core::Status WindowRibbonOverview::Render() {
         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     // Draw empty workflow cards for visible empty workflows in Ribbon mode (or active empty workflow in Grid)
+    const bool dragging_card =
+        (drag_axis_ == DragAxis::MoveCardToWorkflow && drag_card_entry_idx_.has_value());
     const float wf_scroll = workflow_scroll_spring_.Value();
+
+    // Highlight non-empty target workflow row band when dragging a card onto an adjacent/wheel-switched row
+    if (dragging_card &&
+        drag_drop_kind_ == CardDropTargetKind::WorkflowIndex &&
+        drag_drop_wf_target_.has_value() &&
+        *drag_drop_wf_target_ < wf_filtered_indices_.size() &&
+        !wf_filtered_indices_[*drag_drop_wf_target_].empty()) {
+        const std::size_t twf = *drag_drop_wf_target_;
+        if (view_mode_ == core::OverviewViewMode::Ribbon) {
+            const float rdelta = static_cast<float>(twf) - wf_scroll;
+            if (std::fabs(rdelta) <= 1.30f) {
+                const float top_offset = filter_bar_visible_ ? 128.0f : 86.0f;
+                const float band_h = std::max(180.0f, vp.height - top_offset - 56.0f);
+                const float rstep = core::RibbonLayoutEngine::RibbonRowStepHeightDip(vp, filter_bar_visible_);
+                const float rcy = top_offset + band_h * 0.5f + rdelta * rstep;
+                const float z_w = std::min(vp.width - 72.0f, 920.0f);
+                const float z_h = std::min(band_h * 0.78f, rstep * 0.84f);
+                const D2D1_ROUNDED_RECT zrr = D2D1::RoundedRect(
+                    D2D1::RectF((vp.width - z_w) * 0.5f, rcy - z_h * 0.5f, (vp.width + z_w) * 0.5f, rcy + z_h * 0.5f),
+                    22.0f,
+                    22.0f);
+                focus_glow_brush_->SetOpacity(0.14f);
+                dc->FillRoundedRectangle(zrr, focus_glow_brush_.Get());
+                focus_border_brush_->SetOpacity(0.75f);
+                dc->DrawRoundedRectangle(zrr, focus_border_brush_.Get(), 1.6f, dashed_stroke_.Get());
+                focus_border_brush_->SetOpacity(0.96f);
+            }
+        }
+    }
+
     for (std::size_t wf_i = 0; wf_i < workflows_.Count() && wf_i < wf_filtered_indices_.size(); ++wf_i) {
         if (!wf_filtered_indices_[wf_i].empty()) {
             continue;
@@ -671,33 +863,48 @@ core::Status WindowRibbonOverview::Render() {
         if (std::fabs(row_delta) > 1.25f) {
             continue;
         }
+        const bool is_row_drop_target =
+            dragging_card &&
+            drag_drop_kind_ == CardDropTargetKind::WorkflowIndex &&
+            drag_drop_wf_target_.has_value() &&
+            *drag_drop_wf_target_ == wf_i;
         const float row_focus = std::clamp(1.0f - std::fabs(row_delta), 0.0f, 1.0f);
         const core::DipRect erc = core::RibbonLayoutEngine::ComputeEmptyWorkflowCardRect(vp, filter_bar_visible_, row_delta);
         const D2D1_ROUNDED_RECT err = D2D1::RoundedRect(ToD2D(erc), kCardRadiusDip, kCardRadiusDip);
 
-        card_bg_brush_->SetOpacity(0.55f * (0.4f + 0.6f * row_focus));
-        dc->FillRoundedRectangle(err, card_bg_brush_.Get());
-        border_brush_->SetOpacity(0.32f * (0.4f + 0.6f * row_focus));
-        dc->DrawRoundedRectangle(err, wf_i == active_wf ? focus_border_brush_.Get() : border_brush_.Get(), 1.3f, dashed_stroke_.Get());
-        border_brush_->SetOpacity(0.22f);
+        if (is_row_drop_target) {
+            focus_glow_brush_->SetOpacity(0.22f);
+            dc->FillRoundedRectangle(err, focus_glow_brush_.Get());
+            dc->DrawRoundedRectangle(err, focus_border_brush_.Get(), 2.0f);
+        } else {
+            card_bg_brush_->SetOpacity(0.55f * (0.4f + 0.6f * row_focus));
+            dc->FillRoundedRectangle(err, card_bg_brush_.Get());
+            border_brush_->SetOpacity(0.32f * (0.4f + 0.6f * row_focus));
+            dc->DrawRoundedRectangle(err, wf_i == active_wf ? focus_border_brush_.Get() : border_brush_.Get(), 1.3f, dashed_stroke_.Get());
+            border_brush_->SetOpacity(0.22f);
+        }
 
         const wchar_t empty_glyph[] = L"\uE737";
-        muted_brush_->SetOpacity(0.75f * (0.4f + 0.6f * row_focus));
+        ID2D1SolidColorBrush* efg = is_row_drop_target ? focus_border_brush_.Get() : muted_brush_.Get();
+        if (!is_row_drop_target) {
+            muted_brush_->SetOpacity(0.75f * (0.4f + 0.6f * row_focus));
+        }
         dc->DrawTextW(
             empty_glyph,
             1,
             empty_icon_format_.Get(),
             D2D1::RectF(erc.Left(), erc.Center().y - 34.0f, erc.Right(), erc.Center().y + 6.0f),
-            muted_brush_.Get());
+            efg);
 
+        const std::string base_name = workflows_.Workflows()[wf_i].name_utf8;
         const std::wstring wname = platform::Utf8ToWide(
-            filter_query_utf8_.empty() ? workflows_.Workflows()[wf_i].name_utf8 : "无匹配窗口");
+            is_row_drop_target ? ("松手移入 " + base_name) : (filter_query_utf8_.empty() ? base_name : "无匹配窗口"));
         dc->DrawTextW(
             wname.c_str(),
             static_cast<UINT32>(wname.size()),
             empty_format_.Get(),
             D2D1::RectF(erc.Left(), erc.Center().y + 10.0f, erc.Right(), erc.Center().y + 38.0f),
-            muted_brush_.Get());
+            is_row_drop_target ? text_brush_.Get() : muted_brush_.Get());
         muted_brush_->SetOpacity(0.78f);
     }
 
@@ -717,16 +924,18 @@ core::Status WindowRibbonOverview::Render() {
                 continue;
             }
             const auto& slot = slots_[g.entry_index];
+            const bool is_grabbed_src = dragging_card && (g.entry_index == *drag_card_entry_idx_);
+            const float eff_op = is_grabbed_src ? (g.opacity * 0.24f) : g.opacity;
             const bool in_active_wf = (g.workflow_index == active_wf);
-            const bool is_selected = in_active_wf && (g.filtered_slot == workflows_.Workflows()[active_wf].selected_slot);
-            const bool is_hovered = (hovered_card_.has_value() && *hovered_card_ == gi);
-            const bool is_hero = in_active_wf && (is_selected || is_hovered || g.focus_weight > 0.72f);
+            const bool is_selected = !is_grabbed_src && in_active_wf && (g.filtered_slot == workflows_.Workflows()[active_wf].selected_slot);
+            const bool is_hovered = !is_grabbed_src && (hovered_card_.has_value() && *hovered_card_ == gi);
+            const bool is_hero = !is_grabbed_src && in_active_wf && (is_selected || is_hovered || g.focus_weight > 0.72f);
 
             const int shadow_layers = is_hero ? 4 : 2;
             for (int layer = shadow_layers; layer >= 1; --layer) {
                 const float sp = static_cast<float>(layer) * (is_hero ? 3.5f : 2.0f);
                 const float yo = static_cast<float>(layer) * 2.4f;
-                shadow_brush_->SetOpacity((is_hero ? 0.14f : 0.08f) * g.opacity);
+                shadow_brush_->SetOpacity((is_hero ? 0.14f : 0.08f) * eff_op);
                 dc->FillRoundedRectangle(
                     D2D1::RoundedRect(
                         D2D1::RectF(
@@ -740,7 +949,7 @@ core::Status WindowRibbonOverview::Render() {
             }
 
             if (is_selected || (in_active_wf && is_hovered)) {
-                focus_glow_brush_->SetOpacity(0.18f * g.opacity);
+                focus_glow_brush_->SetOpacity(0.18f * eff_op);
                 dc->DrawRoundedRectangle(
                     D2D1::RoundedRect(
                         D2D1::RectF(
@@ -754,22 +963,26 @@ core::Status WindowRibbonOverview::Render() {
                     5.0f);
             }
 
-            card_bg_brush_->SetOpacity(0.80f * g.opacity);
+            card_bg_brush_->SetOpacity(0.80f * eff_op);
             const D2D1_ROUNDED_RECT crr = D2D1::RoundedRect(ToD2D(g.card_rect), kCardRadiusDip, kCardRadiusDip);
             dc->FillRoundedRectangle(crr, card_bg_brush_.Get());
 
             const bool bright_rim = is_selected || (in_active_wf && is_hovered);
             ID2D1SolidColorBrush* rim = bright_rim ? focus_border_brush_.Get() : border_brush_.Get();
-            rim->SetOpacity((bright_rim ? 0.96f : 0.24f) * g.opacity);
-            dc->DrawRoundedRectangle(crr, rim, bright_rim ? 1.8f : 1.0f);
+            rim->SetOpacity((bright_rim ? 0.96f : 0.24f) * eff_op);
+            dc->DrawRoundedRectangle(
+                crr,
+                rim,
+                bright_rim ? 1.8f : 1.0f,
+                is_grabbed_src ? dashed_stroke_.Get() : nullptr);
             rim->SetOpacity(1.0f);
 
-            preview_bg_brush_->SetOpacity(0.84f * g.opacity);
+            preview_bg_brush_->SetOpacity(0.84f * eff_op);
             dc->FillRoundedRectangle(
                 D2D1::RoundedRect(ToD2D(g.preview_rect), kPreviewRadiusDip, kPreviewRadiusDip),
                 preview_bg_brush_.Get());
 
-            if ((!slot.thumb.IsValid() || slot.source_px.width <= 0 || slot.source_px.height <= 0) &&
+            if ((is_grabbed_src || !slot.thumb.IsValid() || slot.source_px.width <= 0 || slot.source_px.height <= 0) &&
                 slot.icon_bmp != nullptr) {
                 constexpr float kBigIcon = 54.0f;
                 const D2D1_RECT_F birc = D2D1::RectF(
@@ -777,7 +990,7 @@ core::Status WindowRibbonOverview::Render() {
                     g.preview_rect.Center().y - kBigIcon * 0.5f,
                     g.preview_rect.Center().x + kBigIcon * 0.5f,
                     g.preview_rect.Center().y + kBigIcon * 0.5f);
-                dc->DrawBitmap(slot.icon_bmp.Get(), birc, 0.92f * g.opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                dc->DrawBitmap(slot.icon_bmp.Get(), birc, 0.92f * eff_op, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             }
 
             const float icon_sz = 20.0f;
@@ -787,13 +1000,13 @@ core::Status WindowRibbonOverview::Render() {
                 dc->DrawBitmap(
                     slot.icon_bmp.Get(),
                     D2D1::RectF(ix, iy, ix + icon_sz, iy + icon_sz),
-                    g.opacity,
+                    eff_op,
                     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             }
 
-            const float actions_reserve = is_hero ? (multi_wf ? 194.0f : 164.0f) : 16.0f;
+            const float actions_reserve = is_hero ? (multi_wf ? 228.0f : 164.0f) : 16.0f;
             const std::wstring wtitle = platform::Utf8ToWide(slot.info.title_utf8);
-            text_brush_->SetOpacity(0.96f * g.opacity);
+            text_brush_->SetOpacity(0.96f * eff_op);
             dc->DrawTextW(
                 wtitle.c_str(),
                 static_cast<UINT32>(wtitle.size()),
@@ -807,15 +1020,47 @@ core::Status WindowRibbonOverview::Render() {
             text_brush_->SetOpacity(0.98f);
 
             if (is_hero) {
-                // Optional 6th leftmost icon: Move window to next workflow
+                // Up / Down workflow move buttons (disabled when no workflow exists in that direction!)
                 if (multi_wf) {
-                    const core::DipRect mrc = g.action_rects[5];
-                    const bool mhov = is_hovered && hovered_action_ == core::CardQuickAction::MoveNextWorkflow;
-                    if (mhov) {
-                        dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(mrc), 7.0f, 7.0f), hover_brush_.Get());
+                    const bool can_up = (g.workflow_index > 0);
+                    const bool can_down = (g.workflow_index + 1 < workflows_.Count());
+
+                    const core::DipRect up_rc = g.action_rects[5];
+                    const bool up_hov = can_up && is_hovered && hovered_action_ == core::CardQuickAction::MoveUpWorkflow;
+                    if (up_hov) {
+                        dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(up_rc), 7.0f, 7.0f), hover_brush_.Get());
                     }
-                    const wchar_t move_g[] = L"\uE8AB";
-                    dc->DrawTextW(move_g, 1, icon_format_.Get(), ToD2D(mrc), mhov ? focus_border_brush_.Get() : muted_brush_.Get());
+                    const wchar_t up_g[] = L"\uE74A";
+                    if (!can_up) {
+                        muted_brush_->SetOpacity(0.24f * eff_op);
+                        dc->DrawTextW(up_g, 1, icon_format_.Get(), ToD2D(up_rc), muted_brush_.Get());
+                        muted_brush_->SetOpacity(0.78f);
+                    } else {
+                        dc->DrawTextW(up_g, 1, icon_format_.Get(), ToD2D(up_rc), up_hov ? focus_border_brush_.Get() : muted_brush_.Get());
+                    }
+
+                    const core::DipRect dn_rc = g.action_rects[6];
+                    const bool dn_hov = can_down && is_hovered && hovered_action_ == core::CardQuickAction::MoveDownWorkflow;
+                    if (dn_hov) {
+                        dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(dn_rc), 7.0f, 7.0f), hover_brush_.Get());
+                    }
+                    const wchar_t dn_g[] = L"\uE74B";
+                    if (!can_down) {
+                        muted_brush_->SetOpacity(0.24f * eff_op);
+                        dc->DrawTextW(dn_g, 1, icon_format_.Get(), ToD2D(dn_rc), muted_brush_.Get());
+                        muted_brush_->SetOpacity(0.78f);
+                    } else {
+                        dc->DrawTextW(dn_g, 1, icon_format_.Get(), ToD2D(dn_rc), dn_hov ? focus_border_brush_.Get() : muted_brush_.Get());
+                    }
+
+                    const float sep_x = (dn_rc.Right() + g.action_rects[0].Left()) * 0.5f;
+                    border_brush_->SetOpacity(0.22f * eff_op);
+                    dc->DrawLine(
+                        D2D1::Point2F(sep_x, dn_rc.Top() + 4.0f),
+                        D2D1::Point2F(sep_x, dn_rc.Bottom() - 4.0f),
+                        border_brush_.Get(),
+                        0.85f);
+                    border_brush_->SetOpacity(0.22f);
                 }
 
                 static constexpr std::array<core::CardQuickAction, 5> kActs = {
@@ -877,7 +1122,8 @@ core::Status WindowRibbonOverview::Render() {
         for (const auto& tl : tabs) {
             const bool is_active = (tl.workflow_index == active_wf);
             const bool is_drop_target =
-                drag_axis_ == DragAxis::MoveCardToWorkflow &&
+                dragging_card &&
+                drag_drop_kind_ == CardDropTargetKind::WorkflowIndex &&
                 drag_drop_wf_target_.has_value() &&
                 *drag_drop_wf_target_ == tl.workflow_index;
             const bool is_hov = hovered_wf_tab_.has_value() && *hovered_wf_tab_ == tl.workflow_index;
@@ -885,7 +1131,7 @@ core::Status WindowRibbonOverview::Render() {
             const D2D1_ROUNDED_RECT trr = D2D1::RoundedRect(ToD2D(tl.tab_rect), 15.0f, 15.0f);
             if (is_drop_target || is_active) {
                 dc->FillRoundedRectangle(trr, tab_active_bg_brush_.Get());
-                dc->DrawRoundedRectangle(trr, focus_border_brush_.Get(), is_drop_target ? 1.8f : 1.15f);
+                dc->DrawRoundedRectangle(trr, focus_border_brush_.Get(), is_drop_target ? 2.0f : 1.15f);
             } else if (is_hov) {
                 dc->FillRoundedRectangle(trr, hover_brush_.Get());
             }
@@ -910,11 +1156,22 @@ core::Status WindowRibbonOverview::Render() {
         }
 
         if (add_btn.width > 1.0f) {
-            if (hover_add_wf_btn_) {
-                dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(add_btn), 15.0f, 15.0f), hover_brush_.Get());
+            const bool add_drop_target =
+                dragging_card && (drag_drop_kind_ == CardDropTargetKind::CreateNewWorkflow);
+            const D2D1_ROUNDED_RECT add_rr = D2D1::RoundedRect(ToD2D(add_btn), 15.0f, 15.0f);
+            if (add_drop_target) {
+                dc->FillRoundedRectangle(add_rr, tab_active_bg_brush_.Get());
+                dc->DrawRoundedRectangle(add_rr, focus_border_brush_.Get(), 2.0f);
+            } else if (hover_add_wf_btn_) {
+                dc->FillRoundedRectangle(add_rr, hover_brush_.Get());
             }
             const wchar_t plus_g[] = L"\uE710";
-            dc->DrawTextW(plus_g, 1, icon_format_.Get(), ToD2D(add_btn), hover_add_wf_btn_ ? focus_border_brush_.Get() : text_brush_.Get());
+            dc->DrawTextW(
+                plus_g,
+                1,
+                icon_format_.Get(),
+                ToD2D(add_btn),
+                (add_drop_target || hover_add_wf_btn_) ? focus_border_brush_.Get() : text_brush_.Get());
         }
 
         // Divider before Search & View Mode buttons
@@ -961,24 +1218,74 @@ core::Status WindowRibbonOverview::Render() {
         }
     }
 
-    // 5. Floating Drag-to-Workflow Ghost Pill when dragging a card onto a top workflow tab
-    if (drag_axis_ == DragAxis::MoveCardToWorkflow &&
-        drag_card_entry_idx_.has_value() &&
-        *drag_card_entry_idx_ < slots_.size()) {
+    // 5. Lifted Floating Window Card Ghost (with live DWM thumbnail & drop target status badge)
+    if (dragging_card && *drag_card_entry_idx_ < slots_.size()) {
         const auto& slot = slots_[*drag_card_entry_idx_];
-        const core::DipRect pill{drag_curr_dip_.x - 86.0f, drag_curr_dip_.y - 18.0f, 172.0f, 36.0f};
-        const D2D1_ROUNDED_RECT prr = D2D1::RoundedRect(ToD2D(pill), 18.0f, 18.0f);
-        dc->FillRoundedRectangle(prr, pill_bg_brush_.Get());
-        dc->DrawRoundedRectangle(prr, focus_border_brush_.Get(), 1.4f);
+        const core::DipRect grc = DragGhostCardRect();
+        const core::DipRect gprev = DragGhostPreviewRect();
+        const bool has_valid_drop = (drag_drop_kind_ != CardDropTargetKind::None);
+
+        for (int layer = 4; layer >= 1; --layer) {
+            const float sp = static_cast<float>(layer) * 3.8f;
+            const float yo = static_cast<float>(layer) * 2.8f + 3.0f;
+            shadow_brush_->SetOpacity(0.16f);
+            dc->FillRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(grc.Left() - sp, grc.Top() - sp + yo, grc.Right() + sp, grc.Bottom() + sp + yo),
+                    16.0f + sp * 0.35f,
+                    16.0f + sp * 0.35f),
+                shadow_brush_.Get());
+        }
+
+        card_bg_brush_->SetOpacity(0.94f);
+        const D2D1_ROUNDED_RECT grr = D2D1::RoundedRect(ToD2D(grc), 15.0f, 15.0f);
+        dc->FillRoundedRectangle(grr, card_bg_brush_.Get());
+        dc->DrawRoundedRectangle(
+            grr,
+            has_valid_drop ? focus_border_brush_.Get() : border_brush_.Get(),
+            has_valid_drop ? 2.0f : 1.25f);
+
         if (slot.icon_bmp != nullptr) {
             dc->DrawBitmap(
                 slot.icon_bmp.Get(),
-                D2D1::RectF(pill.x + 10.0f, pill.y + 8.0f, pill.x + 30.0f, pill.y + 28.0f),
+                D2D1::RectF(grc.x + 10.0f, grc.y + 8.0f, grc.x + 26.0f, grc.y + 24.0f),
                 1.0f,
                 D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
         }
-        const std::wstring t = platform::Utf8ToWide(slot.info.title_utf8);
-        dc->DrawTextW(t.c_str(), static_cast<UINT32>(t.size()), card_title_format_.Get(), D2D1::RectF(pill.x + 36.0f, pill.y, pill.Right() - 10.0f, pill.Bottom()), text_brush_.Get());
+        const std::wstring wt = platform::Utf8ToWide(slot.info.title_utf8);
+        dc->DrawTextW(
+            wt.c_str(),
+            static_cast<UINT32>(wt.size()),
+            card_title_format_.Get(),
+            D2D1::RectF(grc.x + 32.0f, grc.y + 2.0f, grc.Right() - 10.0f, grc.y + 30.0f),
+            text_brush_.Get());
+
+        preview_bg_brush_->SetOpacity(0.90f);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(gprev), 9.0f, 9.0f), preview_bg_brush_.Get());
+        if ((!slot.thumb.IsValid() || slot.source_px.width <= 0 || slot.source_px.height <= 0) &&
+            slot.icon_bmp != nullptr) {
+            dc->DrawBitmap(
+                slot.icon_bmp.Get(),
+                D2D1::RectF(gprev.Center().x - 20.0f, gprev.Center().y - 20.0f, gprev.Center().x + 20.0f, gprev.Center().y + 20.0f),
+                0.92f,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        }
+
+        std::string badge_utf8 = "滚轮可切工作流 · 拖至目标松手";
+        if (drag_drop_kind_ == CardDropTargetKind::CreateNewWorkflow) {
+            badge_utf8 = "+ 松手新建工作流并移入";
+        } else if (drag_drop_kind_ == CardDropTargetKind::WorkflowIndex &&
+                   drag_drop_wf_target_.has_value() &&
+                   *drag_drop_wf_target_ < workflows_.Count()) {
+            badge_utf8 = "松手移入 " + workflows_.Workflows()[*drag_drop_wf_target_].name_utf8;
+        }
+        const std::wstring wbadge = platform::Utf8ToWide(badge_utf8);
+        dc->DrawTextW(
+            wbadge.c_str(),
+            static_cast<UINT32>(wbadge.size()),
+            tab_text_format_.Get(),
+            D2D1::RectF(grc.x + 8.0f, gprev.Bottom() + 2.0f, grc.Right() - 8.0f, grc.Bottom() - 2.0f),
+            has_valid_drop ? focus_border_brush_.Get() : muted_brush_.Get());
     }
 
     // 6. Bottom Minimal Horizontal Pagination Dots (active workflow windows)
@@ -1042,6 +1349,9 @@ void WindowRibbonOverview::SelectWorkflow(std::size_t wf_idx, bool animate_verti
     if (prev < workflows_.Count()) {
         workflows_.Workflows()[prev].scroll_pos = scroll_spring_.Value();
     }
+    if (clamped != prev) {
+        workflow_state_changed_ = true;
+    }
     workflows_.SetActiveIndex(clamped);
 
     if (animate_vertical) {
@@ -1073,6 +1383,7 @@ void WindowRibbonOverview::AddNewWorkflow() {
     }
     const std::size_t new_idx = workflows_.AddWorkflow();
     workflows_.SetActiveIndex(new_idx);
+    workflow_state_changed_ = true;
     RebuildFilterAndLayout(true, false);
     dirty_ = true;
     (void)Render();
@@ -1130,6 +1441,7 @@ void WindowRibbonOverview::DeleteWorkflow(std::size_t wf_idx) {
     if (!workflows_.RemoveWorkflow(wf_idx)) {
         return;
     }
+    workflow_state_changed_ = true;
     hovered_wf_tab_.reset();
     hovered_wf_close_.reset();
     RebuildFilterAndLayout(true, false);
@@ -1142,6 +1454,7 @@ void WindowRibbonOverview::MoveWindowCardToWorkflow(std::size_t entry_idx, std::
         return;
     }
     if (workflows_.MoveWindowToWorkflow(card_entries_[entry_idx].native_id, target_wf_idx)) {
+        workflow_state_changed_ = true;
         hovered_card_.reset();
         hovered_action_ = core::CardQuickAction::None;
         RebuildFilterAndLayout(false, false);
@@ -1182,8 +1495,15 @@ void WindowRibbonOverview::HandleWheelInput(int delta, bool horizontal) noexcept
         return;
     }
 
+    const bool dragging_card =
+        (drag_axis_ == DragAxis::MoveCardToWorkflow && drag_card_entry_idx_.has_value());
+    if (dragging_card && (horizontal || workflows_.Count() < 2)) {
+        return;
+    }
+
     const bool shift_held = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-    const bool switch_workflow_axis = (!horizontal && !shift_held && workflows_.Count() >= 2);
+    const bool switch_workflow_axis =
+        dragging_card || (!horizontal && !shift_held && workflows_.Count() >= 2);
 
     const std::uint64_t now_ms = GetTickCount64();
     const int signed_delta = horizontal ? delta : -delta;
@@ -1207,6 +1527,9 @@ void WindowRibbonOverview::HandleWheelInput(int delta, bool horizontal) noexcept
             const int dir = wheel_accum_ > 0 ? +1 : -1;
             if (switch_workflow_axis) {
                 StepWorkflow(dir);
+                if (dragging_card) {
+                    UpdateCardDropTarget(drag_curr_dip_);
+                }
             } else {
                 StepSelection(dir);
             }
@@ -1287,10 +1610,15 @@ void WindowRibbonOverview::ExecuteQuickAction(std::size_t card_idx, core::CardQu
         return;
     }
 
-    if (action == core::CardQuickAction::MoveNextWorkflow) {
-        if (workflows_.Count() >= 2) {
-            const std::size_t next_wf = (card_wf + 1) % workflows_.Count();
-            MoveWindowCardToWorkflow(entry_idx, next_wf);
+    if (action == core::CardQuickAction::MoveUpWorkflow) {
+        if (card_wf > 0) {
+            MoveWindowCardToWorkflow(entry_idx, card_wf - 1);
+        }
+        return;
+    }
+    if (action == core::CardQuickAction::MoveDownWorkflow) {
+        if (card_wf + 1 < workflows_.Count()) {
+            MoveWindowCardToWorkflow(entry_idx, card_wf + 1);
         }
         return;
     }
@@ -1338,7 +1666,8 @@ void WindowRibbonOverview::ExecuteQuickAction(std::size_t card_idx, core::CardQu
             RebuildFilterAndLayout(false, false);
             break;
 
-        case core::CardQuickAction::MoveNextWorkflow:
+        case core::CardQuickAction::MoveUpWorkflow:
+        case core::CardQuickAction::MoveDownWorkflow:
         case core::CardQuickAction::None:
             break;
     }
@@ -1392,13 +1721,22 @@ LRESULT WindowRibbonOverview::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noex
                 const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                 switch (wp) {
                     case VK_ESCAPE:
-                        if (filter_bar_visible_ || !filter_query_utf8_.empty()) {
+                        if (pointer_down_) {
+                            pointer_down_ = false;
+                            drag_axis_ = DragAxis::None;
+                            drag_drop_kind_ = CardDropTargetKind::None;
+                            drag_drop_wf_target_.reset();
+                            drag_card_entry_idx_.reset();
+                            ReleaseCapture();
+                            dirty_ = true;
+                            (void)Render();
+                        } else if (filter_bar_visible_ || !filter_query_utf8_.empty()) {
                             filter_query_utf8_.clear();
                             filter_bar_visible_ = false;
                             RebuildFilterAndLayout(true, false);
                             (void)Render();
                         } else {
-                            Close();
+                            CloseAndSyncWorkflowIfChanged();
                         }
                         return 0;
 
@@ -1408,11 +1746,17 @@ LRESULT WindowRibbonOverview::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noex
 
                     case VK_UP:
                         StepWorkflow(-1);
+                        if (drag_axis_ == DragAxis::MoveCardToWorkflow) {
+                            UpdateCardDropTarget(drag_curr_dip_);
+                        }
                         (void)Render();
                         return 0;
 
                     case VK_DOWN:
                         StepWorkflow(+1);
+                        if (drag_axis_ == DragAxis::MoveCardToWorkflow) {
+                            UpdateCardDropTarget(drag_curr_dip_);
+                        }
                         (void)Render();
                         return 0;
 
@@ -1514,16 +1858,19 @@ LRESULT WindowRibbonOverview::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noex
                     return 0;
                 }
 
-                // Check if clicking a quick action button on a card (don't start drag)
+                // Check if clicking a quick action button on a card (don't start drag);
+                // otherwise pressing on ANY visible card arms instant lifted card drag!
                 const auto hit = core::RibbonLayoutEngine::HitTestCard(card_geoms_, pt);
-                if (hit.has_value() && card_geoms_[*hit].workflow_index == workflows_.ActiveIndex()) {
-                    if (core::RibbonLayoutEngine::HitTestQuickAction(
+                if (hit.has_value()) {
+                    if (card_geoms_[*hit].workflow_index == workflows_.ActiveIndex() &&
+                        core::RibbonLayoutEngine::HitTestQuickAction(
                             card_geoms_[*hit],
                             pt,
                             workflows_.Count() >= 2) != core::CardQuickAction::None) {
                         return 0;
                     }
                     drag_card_entry_idx_ = card_geoms_[*hit].entry_index;
+                    drag_origin_wf_ = card_geoms_[*hit].workflow_index;
                 } else {
                     drag_card_entry_idx_.reset();
                 }
@@ -1534,6 +1881,7 @@ LRESULT WindowRibbonOverview::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noex
                 drag_curr_dip_ = pt;
                 drag_start_scroll_h_ = scroll_spring_.Value();
                 drag_start_scroll_v_ = workflow_scroll_spring_.Value();
+                drag_drop_kind_ = CardDropTargetKind::None;
                 drag_drop_wf_target_.reset();
                 SetCapture(hwnd_);
                 return 0;
@@ -1556,25 +1904,28 @@ LRESULT WindowRibbonOverview::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noex
                     const float dx = pt.x - drag_start_dip_.x;
                     const float dy = pt.y - drag_start_dip_.y;
 
-                    if (drag_axis_ == DragAxis::None && std::hypot(dx, dy) > 14.0f) {
-                        if (std::fabs(dx) >= std::fabs(dy)) {
-                            drag_axis_ = DragAxis::HorizontalWindows;
-                        } else if (drag_card_entry_idx_.has_value() && dy < -14.0f && workflows_.Count() >= 2 && pt.y < kTopBarYDip + 160.0f) {
+                    if (drag_card_entry_idx_.has_value()) {
+                        // Holding a window card: lift immediately in ANY 360° direction (> 8 DIP),
+                        // NEVER auto-scroll on top/bottom screen edge (use mouse wheel to switch workflows)!
+                        if (drag_axis_ == DragAxis::None && std::hypot(dx, dy) > 8.0f) {
                             drag_axis_ = DragAxis::MoveCardToWorkflow;
-                        } else if (workflows_.Count() >= 2) {
-                            drag_axis_ = DragAxis::VerticalWorkflows;
-                        } else {
-                            drag_axis_ = DragAxis::HorizontalWindows;
+                            hovered_card_.reset();
+                            hovered_action_ = core::CardQuickAction::None;
                         }
+                        if (drag_axis_ == DragAxis::MoveCardToWorkflow) {
+                            UpdateCardDropTarget(pt);
+                            (void)Render();
+                        }
+                        return 0;
                     }
 
-                    // Promote a vertical drag of a card into MoveCardToWorkflow once cursor reaches top workflow bar!
-                    if (drag_axis_ == DragAxis::VerticalWorkflows &&
-                        drag_card_entry_idx_.has_value() &&
-                        workflows_.Count() >= 2 &&
-                        pt.y <= bar.Bottom() + 24.0f) {
-                        drag_axis_ = DragAxis::MoveCardToWorkflow;
-                        workflow_scroll_spring_.SetTarget(static_cast<float>(workflows_.ActiveIndex()));
+                    // Empty-space swipe navigation (when NOT dragging a window card)
+                    if (drag_axis_ == DragAxis::None && std::hypot(dx, dy) > 14.0f) {
+                        if (std::fabs(dx) >= std::fabs(dy) || workflows_.Count() < 2) {
+                            drag_axis_ = DragAxis::HorizontalWindows;
+                        } else {
+                            drag_axis_ = DragAxis::VerticalWorkflows;
+                        }
                     }
 
                     const core::DipSize vp = core::ToDip(surface_.SizePx(), surface_.DpiScale());
@@ -1599,15 +1950,6 @@ LRESULT WindowRibbonOverview::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noex
                         const float next_v = std::clamp(drag_start_scroll_v_ - dy / row_step, -0.20f, max_v + 0.20f);
                         workflow_scroll_spring_.SnapTo(next_v);
                         RecomputeCardGeometries();
-                        (void)Render();
-                    } else if (drag_axis_ == DragAxis::MoveCardToWorkflow) {
-                        drag_drop_wf_target_.reset();
-                        for (const auto& tl : tabs) {
-                            if (tl.tab_rect.Contains(pt)) {
-                                drag_drop_wf_target_ = tl.workflow_index;
-                                break;
-                            }
-                        }
                         (void)Render();
                     }
                     return 0;
@@ -1658,10 +2000,15 @@ LRESULT WindowRibbonOverview::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noex
 
                 if (pointer_down_) {
                     const DragAxis axis = drag_axis_;
+                    if (axis == DragAxis::MoveCardToWorkflow) {
+                        UpdateCardDropTarget(pt);
+                    }
+                    const CardDropTargetKind drop_kind = drag_drop_kind_;
                     const auto drop_wf = drag_drop_wf_target_;
                     const auto drag_entry = drag_card_entry_idx_;
                     pointer_down_ = false;
                     drag_axis_ = DragAxis::None;
+                    drag_drop_kind_ = CardDropTargetKind::None;
                     drag_drop_wf_target_.reset();
                     drag_card_entry_idx_.reset();
                     ReleaseCapture();
@@ -1688,9 +2035,18 @@ LRESULT WindowRibbonOverview::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noex
                         return 0;
                     }
                     if (axis == DragAxis::MoveCardToWorkflow) {
-                        if (drop_wf.has_value() && drag_entry.has_value()) {
+                        if (drop_kind == CardDropTargetKind::CreateNewWorkflow &&
+                            drag_entry.has_value() &&
+                            workflows_.Count() < kMaxWorkflows) {
+                            const std::size_t new_wf = workflows_.AddWorkflow();
+                            workflow_state_changed_ = true;
+                            MoveWindowCardToWorkflow(*drag_entry, new_wf);
+                        } else if (drop_kind == CardDropTargetKind::WorkflowIndex &&
+                                   drop_wf.has_value() &&
+                                   drag_entry.has_value()) {
                             MoveWindowCardToWorkflow(*drag_entry, *drop_wf);
                         } else {
+                            dirty_ = true;
                             (void)Render();
                         }
                         return 0;
@@ -1793,7 +2149,7 @@ LRESULT WindowRibbonOverview::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noex
                     }
                 }
 
-                Close();
+                CloseAndSyncWorkflowIfChanged();
                 return 0;
             }
 
@@ -1816,7 +2172,7 @@ LRESULT WindowRibbonOverview::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noex
                         return 0;
                     }
                 }
-                Close();
+                CloseAndSyncWorkflowIfChanged();
                 return 0;
             }
         }
