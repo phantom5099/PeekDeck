@@ -7,6 +7,7 @@
 #include <dwmapi.h>
 #include <endpointvolume.h>
 #include <highlevelmonitorconfigurationapi.h>
+#include <imm.h>
 #include <knownfolders.h>
 #include <mmdeviceapi.h>
 #include <oleauto.h>
@@ -1241,15 +1242,695 @@ void SystemControls::OpenNativeWifiFlyout() noexcept {
 void SystemControls::OpenNativeQuickSettings() noexcept { SendWinChord('A'); }
 void SystemControls::OpenNativeNotifications() noexcept { SendWinChord('N'); }
 void SystemControls::OpenNativeStartMenu() noexcept {
+    Sleep(15);
+    const WORD sc = static_cast<WORD>(MapVirtualKeyW(VK_LWIN, MAPVK_VK_TO_VSC));
     INPUT inputs[2]{};
     inputs[0].type = INPUT_KEYBOARD;
     inputs[0].ki.wVk = VK_LWIN;
+    inputs[0].ki.wScan = sc;
+    inputs[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
     inputs[1].type = INPUT_KEYBOARD;
     inputs[1].ki.wVk = VK_LWIN;
-    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    inputs[1].ki.wScan = sc;
+    inputs[1].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
     SendInput(2, inputs, sizeof(INPUT));
+
+    for (int i = 0; i < 4; ++i) {
+        Sleep(20);
+        if (const HWND fg = GetForegroundWindow(); fg != nullptr) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(fg, &pid);
+            if (pid != 0) {
+                const std::wstring exe_l = LowerWide(QueryProcessExePath(pid));
+                if (exe_l.ends_with(L"\\startmenuexperiencehost.exe") ||
+                    exe_l.ends_with(L"\\searchhost.exe")) {
+                    return;
+                }
+            }
+        }
+    }
+    if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr); tray != nullptr) {
+        PostMessageW(tray, WM_SYSCOMMAND, SC_TASKLIST, 0);
+    } else if (HWND prog = FindWindowW(L"Progman", nullptr); prog != nullptr) {
+        PostMessageW(prog, WM_SYSCOMMAND, SC_TASKLIST, 0);
+    }
 }
 void SystemControls::OpenNativePowerUserMenu() noexcept { SendWinChord('X'); }
+
+namespace {
+
+constexpr WPARAM kImcGetConversionMode = 0x0001;
+constexpr WPARAM kImcSetConversionMode = 0x0002;
+constexpr WPARAM kImcGetOpenStatus = 0x0005;
+constexpr WPARAM kImcSetOpenStatus = 0x0006;
+
+std::atomic<HWND> g_last_external_fg_hwnd{nullptr};
+std::atomic<HWND> g_last_external_focus_hwnd{nullptr};
+
+bool IsCloakedWindow(HWND hwnd) noexcept {
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))) {
+        return cloaked != 0;
+    }
+    return false;
+}
+
+bool IsNativeShellFlyoutHwnd(HWND hwnd) noexcept {
+    if (hwnd == nullptr || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsCloakedWindow(hwnd)) {
+        return false;
+    }
+    wchar_t cls[96]{};
+    const int clen = GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+    const std::wstring cls_l = LowerWide(std::wstring_view(cls, clen > 0 ? static_cast<std::size_t>(clen) : 0));
+    if (cls_l == L"controlcenterwindow" ||
+        cls_l == L"toplevelwindowforoverflowxamlisland" ||
+        cls_l == L"notifyiconoverflowwindow" ||
+        cls_l == L"#32768") {
+        return true;
+    }
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) {
+        return false;
+    }
+    const std::wstring exe_l = LowerWide(QueryProcessExePath(pid));
+    return exe_l.ends_with(L"\\shellexperiencehost.exe") ||
+           exe_l.ends_with(L"\\startmenuexperiencehost.exe") ||
+           exe_l.ends_with(L"\\searchhost.exe") ||
+           exe_l.ends_with(L"\\screenclippinghost.exe") ||
+           exe_l.ends_with(L"\\textinputhost.exe") ||
+           exe_l.ends_with(L"\\lockapp.exe");
+}
+
+struct NativeTrayImeUiaCache {
+    HWND tray_hwnd{nullptr};
+    ComPtr<IUIAutomation> uia;
+    ComPtr<IUIAutomationElement> ime_btn;
+    ComPtr<IUIAutomationElement> lang_btn;
+    ComPtr<IUIAutomationCondition> text_cond;
+    std::uint64_t last_bind_ms{0};
+};
+
+NativeTrayImeUiaCache& GetTrayImeUiaCache() noexcept {
+    thread_local NativeTrayImeUiaCache cache{};
+    return cache;
+}
+
+bool EnsureTrayImeUiaBound(NativeTrayImeUiaCache& c) noexcept {
+    const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (tray == nullptr || !IsWindow(tray)) {
+        c.tray_hwnd = nullptr;
+        c.ime_btn.Reset();
+        c.lang_btn.Reset();
+        return false;
+    }
+    if (c.tray_hwnd == tray && (c.ime_btn != nullptr || c.lang_btn != nullptr)) {
+        return true;
+    }
+
+    const std::uint64_t now_ms = GetTickCount64();
+    if (c.tray_hwnd == tray && now_ms - c.last_bind_ms < 2000ULL) {
+        return false;
+    }
+    c.tray_hwnd = tray;
+    c.last_bind_ms = now_ms;
+    c.ime_btn.Reset();
+    c.lang_btn.Reset();
+
+    if (!c.uia) {
+        if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&c.uia))) || !c.uia) {
+            return false;
+        }
+    }
+    if (!c.text_cond) {
+        VARIANT vt{};
+        VariantInit(&vt);
+        vt.vt = VT_I4;
+        vt.lVal = UIA_TextControlTypeId;
+        (void)c.uia->CreatePropertyCondition(UIA_ControlTypePropertyId, vt, &c.text_cond);
+        VariantClear(&vt);
+    }
+
+    ComPtr<IUIAutomationElement> root;
+    if (FAILED(c.uia->ElementFromHandle(tray, &root)) || !root) {
+        return false;
+    }
+
+    auto find_prop = [&](PROPERTYID pid, const wchar_t* val) -> ComPtr<IUIAutomationElement> {
+        VARIANT v{};
+        VariantInit(&v);
+        v.vt = VT_BSTR;
+        v.bstrVal = SysAllocString(val);
+        ComPtr<IUIAutomationCondition> cond;
+        ComPtr<IUIAutomationElement> found;
+        if (v.bstrVal != nullptr && SUCCEEDED(c.uia->CreatePropertyCondition(pid, v, &cond)) && cond) {
+            (void)root->FindFirst(TreeScope_Descendants, cond.Get(), &found);
+        }
+        VariantClear(&v);
+        return found;
+    };
+
+    c.ime_btn = find_prop(UIA_AutomationIdPropertyId, L"SystemTray.IMEButton");
+    if (!c.ime_btn) {
+        c.ime_btn = find_prop(UIA_ClassNamePropertyId, L"SystemTray.IMEButton");
+    }
+    c.lang_btn = find_prop(UIA_AutomationIdPropertyId, L"SystemTray.InputIndicatorButton");
+    if (!c.lang_btn) {
+        c.lang_btn = find_prop(UIA_ClassNamePropertyId, L"SystemTray.InputIndicatorButton");
+    }
+    return c.ime_btn != nullptr || c.lang_btn != nullptr;
+}
+
+bool ReadElementNameSafe(ComPtr<IUIAutomationElement>& el, std::wstring& out_name) noexcept {
+    out_name.clear();
+    if (!el) return false;
+    BSTR bstr = nullptr;
+    const HRESULT hr = el->get_CurrentName(&bstr);
+    if (FAILED(hr)) {
+        el.Reset();
+        return false;
+    }
+    if (bstr != nullptr) {
+        out_name.assign(bstr, SysStringLen(bstr));
+        SysFreeString(bstr);
+    }
+    return true;
+}
+
+bool IsPrintableShortBadge(std::wstring_view s) noexcept {
+    if (s.empty() || s.size() > 6) return false;
+    for (wchar_t ch : s) {
+        if (ch < 0x20 || (ch >= 0xE000 && ch <= 0xF8FF) || ch == 0xFFFD) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<std::wstring> ReadElementTextBlocks(IUIAutomationElement* el, IUIAutomationCondition* text_cond) {
+    std::vector<std::wstring> out;
+    if (el == nullptr || text_cond == nullptr) return out;
+    ComPtr<IUIAutomationElementArray> arr;
+    if (FAILED(el->FindAll(TreeScope_Descendants, text_cond, &arr)) || !arr) {
+        return out;
+    }
+    int count = 0;
+    (void)arr->get_Length(&count);
+    for (int i = 0; i < count && out.size() < 2; ++i) {
+        ComPtr<IUIAutomationElement> child;
+        if (FAILED(arr->GetElement(i, &child)) || !child) continue;
+        BSTR bstr = nullptr;
+        if (SUCCEEDED(child->get_CurrentName(&bstr)) && bstr != nullptr) {
+            std::wstring txt(bstr, SysStringLen(bstr));
+            SysFreeString(bstr);
+            while (!txt.empty() && (txt.front() == L' ' || txt.front() == L'\t' || txt.front() == L'\r' || txt.front() == L'\n')) {
+                txt.erase(txt.begin());
+            }
+            while (!txt.empty() && (txt.back() == L' ' || txt.back() == L'\t' || txt.back() == L'\r' || txt.back() == L'\n')) {
+                txt.pop_back();
+            }
+            if (IsPrintableShortBadge(txt)) {
+                if (out.empty() || out.back() != txt) {
+                    out.push_back(std::move(txt));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+std::atomic<bool> g_last_cn_native{true};
+std::atomic<int> g_last_jp_mode{1}; // 0=A, 1=あ, 2=カ, 3=ｶ
+std::atomic<bool> g_last_kr_native{true};
+
+HWND ResolveActiveInputTargetWindow(DWORD ignore_pid, HWND& out_focus_hwnd, DWORD& out_tid) noexcept {
+    HWND fg = GetForegroundWindow();
+    if (fg != nullptr && IsWindow(fg)) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(fg, &pid);
+        wchar_t cls[64]{};
+        GetClassNameW(fg, cls, static_cast<int>(std::size(cls)));
+        const std::wstring cls_l = LowerWide(cls);
+        if (pid != 0 && pid != ignore_pid &&
+            !IsNativeShellFlyoutHwnd(fg) &&
+            cls_l != L"shell_traywnd" &&
+            cls_l != L"shell_secondarytraywnd" &&
+            cls_l != L"progman" && cls_l != L"workerw") {
+            g_last_external_fg_hwnd.store(fg, std::memory_order_relaxed);
+
+            HWND best_focus = nullptr;
+            GUITHREADINFO gti_sys{};
+            gti_sys.cbSize = sizeof(gti_sys);
+            if (GetGUIThreadInfo(0, &gti_sys) && gti_sys.hwndFocus != nullptr && IsWindow(gti_sys.hwndFocus)) {
+                DWORD fpid = 0;
+                GetWindowThreadProcessId(gti_sys.hwndFocus, &fpid);
+                if (fpid != 0 && fpid != ignore_pid) {
+                    best_focus = gti_sys.hwndFocus;
+                }
+            }
+            if (best_focus == nullptr) {
+                HWND root_probe = fg;
+                wchar_t rcls[64]{};
+                GetClassNameW(root_probe, rcls, static_cast<int>(std::size(rcls)));
+                if (_wcsicmp(rcls, L"ApplicationFrameWindow") == 0) {
+                    if (HWND core_w = FindWindowExW(root_probe, nullptr, L"Windows.UI.Core.CoreWindow", nullptr);
+                        core_w != nullptr && IsWindowVisible(core_w)) {
+                        root_probe = core_w;
+                    }
+                }
+                const DWORD rtid = GetWindowThreadProcessId(root_probe, nullptr);
+                GUITHREADINFO gti{};
+                gti.cbSize = sizeof(gti);
+                if (rtid != 0 && GetGUIThreadInfo(rtid, &gti) && gti.hwndFocus != nullptr && IsWindow(gti.hwndFocus)) {
+                    best_focus = gti.hwndFocus;
+                } else {
+                    best_focus = root_probe;
+                }
+            }
+            g_last_external_focus_hwnd.store(best_focus, std::memory_order_relaxed);
+        }
+    }
+
+    HWND root = g_last_external_fg_hwnd.load(std::memory_order_relaxed);
+    if (root != nullptr && !IsWindow(root)) {
+        root = nullptr;
+    }
+    if (root == nullptr && fg != nullptr && IsWindow(fg)) {
+        root = fg;
+    }
+
+    HWND focus = g_last_external_focus_hwnd.load(std::memory_order_relaxed);
+    if (focus != nullptr && !IsWindow(focus)) {
+        focus = nullptr;
+    }
+    if (focus == nullptr) {
+        focus = root;
+    }
+
+    out_focus_hwnd = focus;
+    out_tid = focus != nullptr
+        ? GetWindowThreadProcessId(focus, nullptr)
+        : (root != nullptr ? GetWindowThreadProcessId(root, nullptr) : 0);
+    return root;
+}
+
+} // namespace
+
+bool SystemControls::IsNativeShellFlyoutOpen() noexcept {
+    if (IsNativeShellFlyoutHwnd(GetForegroundWindow())) {
+        return true;
+    }
+    if (HWND cc = FindWindowW(L"ControlCenterWindow", nullptr);
+        cc != nullptr && IsWindowVisible(cc) && !IsCloakedWindow(cc)) {
+        return true;
+    }
+    if (FindVisibleNativeOverflowWindow() != nullptr) {
+        return true;
+    }
+    return false;
+}
+
+void SystemControls::DismissNativeShellFlyouts() noexcept {
+    if (FindVisibleNativeOverflowWindow() != nullptr) {
+        (void)ToggleNativeTrayOverflow();
+    }
+    const HWND fg = GetForegroundWindow();
+    if (IsNativeShellFlyoutHwnd(fg)) {
+        SendMediaKey(VK_ESCAPE);
+        for (int i = 0; i < 10; ++i) {
+            Sleep(12);
+            if (!IsNativeShellFlyoutOpen()) {
+                break;
+            }
+        }
+    }
+    if (HWND cc = FindWindowW(L"ControlCenterWindow", nullptr);
+        cc != nullptr && IsWindowVisible(cc) && !IsCloakedWindow(cc)) {
+        HWND target = FindWindowExW(cc, nullptr, L"Windows.UI.Core.CoreWindow", nullptr);
+        if (target == nullptr) target = cc;
+        PostMessageW(target, WM_KEYDOWN, VK_ESCAPE, 0);
+        PostMessageW(target, WM_KEYUP, VK_ESCAPE, 0);
+        PostMessageW(cc, WM_ACTIVATE, WA_INACTIVE, 0);
+    }
+}
+
+InputMethodSnapshot SystemControls::QueryActiveInputMethod(DWORD ignore_pid) noexcept {
+    InputMethodSnapshot snap{};
+    HWND focus_hwnd = nullptr;
+    DWORD tid = 0;
+    HWND root_hwnd = ResolveActiveInputTargetWindow(ignore_pid, focus_hwnd, tid);
+
+    const HKL hkl = GetKeyboardLayout(tid);
+    const WORD lang_id = LOWORD(reinterpret_cast<std::uintptr_t>(hkl));
+    const WORD prim = PRIMARYLANGID(lang_id);
+
+    auto query_imm = [&](DWORD_PTR& out_open, DWORD_PTR& out_conv, bool& out_valid) {
+        out_valid = false;
+        HWND ime_wnd = focus_hwnd != nullptr ? ImmGetDefaultIMEWnd(focus_hwnd) : nullptr;
+        if (ime_wnd == nullptr && root_hwnd != nullptr && root_hwnd != focus_hwnd) {
+            ime_wnd = ImmGetDefaultIMEWnd(root_hwnd);
+        }
+        if (ime_wnd != nullptr && IsWindow(ime_wnd)) {
+            DWORD_PTR ro = 0;
+            DWORD_PTR rc = 0;
+            const bool ok_o = SendMessageTimeoutW(ime_wnd, WM_IME_CONTROL, kImcGetOpenStatus, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 25, &ro) != 0;
+            const bool ok_c = SendMessageTimeoutW(ime_wnd, WM_IME_CONTROL, kImcGetConversionMode, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 25, &rc) != 0;
+            if (ok_o || ok_c) {
+                out_open = ro;
+                out_conv = rc;
+                out_valid = true;
+            }
+        }
+    };
+
+    // 1. Read verbatim native Windows 11 SystemTray.IMEButton & SystemTray.InputIndicatorButton when synced
+    bool native_tray_lang_synced = false;
+    std::wstring tray_lang_name;
+    std::vector<std::wstring> tray_lang_texts;
+    std::wstring tray_ime_name;
+    std::vector<std::wstring> tray_ime_texts;
+
+    auto& uia_c = GetTrayImeUiaCache();
+    if (EnsureTrayImeUiaBound(uia_c)) {
+        if (ReadElementNameSafe(uia_c.lang_btn, tray_lang_name)) {
+            tray_lang_texts = ReadElementTextBlocks(uia_c.lang_btn.Get(), uia_c.text_cond.Get());
+            const std::wstring ln = LowerWide(tray_lang_name);
+            if (prim == LANG_CHINESE) {
+                native_tray_lang_synced =
+                    ln.find(L"中文") != std::wstring::npos ||
+                    ln.find(L"chinese") != std::wstring::npos ||
+                    ln.find(L"拼") != std::wstring::npos ||
+                    ln.find(L"五笔") != std::wstring::npos ||
+                    ln.find(L"注音") != std::wstring::npos ||
+                    ln.find(L"仓颉") != std::wstring::npos ||
+                    ln.find(L"速成") != std::wstring::npos;
+            } else if (prim == LANG_JAPANESE) {
+                native_tray_lang_synced =
+                    ln.find(L"日") != std::wstring::npos ||
+                    ln.find(L"japanese") != std::wstring::npos;
+            } else if (prim == LANG_ENGLISH || lang_id == 0) {
+                native_tray_lang_synced =
+                    ln.find(L"英") != std::wstring::npos ||
+                    ln.find(L"english") != std::wstring::npos ||
+                    ln.find(L"eng") != std::wstring::npos;
+            } else if (prim == LANG_KOREAN) {
+                native_tray_lang_synced =
+                    ln.find(L"韩") != std::wstring::npos ||
+                    ln.find(L"韓") != std::wstring::npos ||
+                    ln.find(L"korean") != std::wstring::npos;
+            }
+        }
+        if (native_tray_lang_synced && uia_c.ime_btn) {
+            if (ReadElementNameSafe(uia_c.ime_btn, tray_ime_name)) {
+                tray_ime_texts = ReadElementTextBlocks(uia_c.ime_btn.Get(), uia_c.text_cond.Get());
+            }
+        }
+    }
+
+    auto apply_native_lang_texts = [&](std::string_view fallback_l1, std::string_view fallback_l2 = {}) {
+        if (native_tray_lang_synced && !tray_lang_texts.empty()) {
+            snap.lang_line1_utf8 = WideToUtf8(tray_lang_texts[0]);
+            snap.lang_line2_utf8 = tray_lang_texts.size() >= 2 ? WideToUtf8(tray_lang_texts[1]) : std::string{};
+        } else {
+            snap.lang_line1_utf8 = std::string(fallback_l1);
+            snap.lang_line2_utf8 = std::string(fallback_l2);
+        }
+    };
+
+    if (prim == LANG_ENGLISH || lang_id == 0) {
+        snap.has_mode_badge = false;
+        snap.mode_badge_utf8.clear();
+        snap.is_native_conversion = false;
+        apply_native_lang_texts("ENG");
+        return snap;
+    }
+
+    if (prim == LANG_CHINESE) {
+        snap.has_mode_badge = true;
+        std::string cn_kb = "拼";
+        if (tray_lang_name.find(L"五笔") != std::wstring::npos || tray_lang_name.find(L"五筆") != std::wstring::npos) {
+            cn_kb = "五";
+        } else if (tray_lang_name.find(L"注音") != std::wstring::npos) {
+            cn_kb = "注";
+        } else if (tray_lang_name.find(L"仓颉") != std::wstring::npos || tray_lang_name.find(L"倉頡") != std::wstring::npos) {
+            cn_kb = "仓";
+        } else if (tray_lang_name.find(L"速成") != std::wstring::npos) {
+            cn_kb = "速";
+        }
+        apply_native_lang_texts(cn_kb);
+
+        bool resolved = false;
+        bool cn_mode = g_last_cn_native.load(std::memory_order_relaxed);
+        if (native_tray_lang_synced) {
+            if (!tray_ime_texts.empty() && (tray_ime_texts[0] == L"中" || tray_ime_texts[0] == L"英")) {
+                cn_mode = (tray_ime_texts[0] == L"中");
+                resolved = true;
+            } else if (!tray_ime_name.empty() &&
+                       tray_ime_name.find(L"禁用") == std::wstring::npos &&
+                       tray_ime_name.find(L"disabled") == std::wstring::npos &&
+                       tray_ime_name.find(L"Disabled") == std::wstring::npos) {
+                if (tray_ime_name.find(L"中文模式") != std::wstring::npos ||
+                    tray_ime_name.find(L"簡體中文") != std::wstring::npos ||
+                    tray_ime_name.find(L"繁體中文") != std::wstring::npos ||
+                    tray_ime_name.find(L"Chinese") != std::wstring::npos) {
+                    cn_mode = true;
+                    resolved = true;
+                } else if (tray_ime_name.find(L"英语模式") != std::wstring::npos ||
+                           tray_ime_name.find(L"英數") != std::wstring::npos ||
+                           tray_ime_name.find(L"English") != std::wstring::npos) {
+                    cn_mode = false;
+                    resolved = true;
+                }
+            }
+        }
+        if (!resolved) {
+            DWORD_PTR open_st = 0;
+            DWORD_PTR conv_st = 0;
+            bool imm_ok = false;
+            query_imm(open_st, conv_st, imm_ok);
+            // Only trust IMM32 when IME context is initialized (open_st != 0); open_st==0 && conv_st==0
+            // occurs on pure-TSF / non-focused windows and must NOT falsely flip "中" to "英"!
+            if (imm_ok && open_st != 0) {
+                cn_mode = (conv_st & 0x0001U) != 0;
+                resolved = true;
+            }
+        }
+        if (resolved) {
+            g_last_cn_native.store(cn_mode, std::memory_order_relaxed);
+        }
+        snap.mode_badge_utf8 = cn_mode ? "中" : "英";
+        snap.is_native_conversion = cn_mode;
+        return snap;
+    }
+
+    if (prim == LANG_JAPANESE) {
+        snap.has_mode_badge = true;
+        apply_native_lang_texts("日");
+
+        bool resolved = false;
+        int jp_mode = g_last_jp_mode.load(std::memory_order_relaxed);
+        if (native_tray_lang_synced) {
+            if (!tray_ime_texts.empty()) {
+                const auto& t = tray_ime_texts[0];
+                if (t == L"あ") { jp_mode = 1; resolved = true; }
+                else if (t == L"カ") { jp_mode = 2; resolved = true; }
+                else if (t == L"ｶ") { jp_mode = 3; resolved = true; }
+                else if (t == L"A" || t == L"Ａ") { jp_mode = 0; resolved = true; }
+            }
+            if (!resolved && !tray_ime_name.empty() &&
+                tray_ime_name.find(L"禁用") == std::wstring::npos &&
+                tray_ime_name.find(L"disabled") == std::wstring::npos) {
+                if (tray_ime_name.find(L"平假名") != std::wstring::npos ||
+                    tray_ime_name.find(L"Hiragana") != std::wstring::npos) {
+                    jp_mode = 1; resolved = true;
+                } else if (tray_ime_name.find(L"半角片假名") != std::wstring::npos ||
+                           tray_ime_name.find(L"半形片假名") != std::wstring::npos) {
+                    jp_mode = 3; resolved = true;
+                } else if (tray_ime_name.find(L"片假名") != std::wstring::npos ||
+                           tray_ime_name.find(L"Katakana") != std::wstring::npos) {
+                    jp_mode = 2; resolved = true;
+                } else if (tray_ime_name.find(L"字母数字") != std::wstring::npos ||
+                           tray_ime_name.find(L"Alphanumeric") != std::wstring::npos ||
+                           tray_ime_name.find(L"Direct") != std::wstring::npos) {
+                    jp_mode = 0; resolved = true;
+                }
+            }
+        }
+        if (!resolved) {
+            DWORD_PTR open_st = 0;
+            DWORD_PTR conv_st = 0;
+            bool imm_ok = false;
+            query_imm(open_st, conv_st, imm_ok);
+            if (imm_ok && (open_st != 0 || conv_st != 0)) {
+                if (open_st == 0 || (conv_st & 0x0001U) == 0) jp_mode = 0;
+                else if ((conv_st & 0x0002U) != 0) jp_mode = 2;
+                else jp_mode = 1;
+                resolved = true;
+            }
+        }
+        if (resolved) {
+            g_last_jp_mode.store(jp_mode, std::memory_order_relaxed);
+        }
+        if (jp_mode == 1) { snap.mode_badge_utf8 = "あ"; snap.is_native_conversion = true; }
+        else if (jp_mode == 2) { snap.mode_badge_utf8 = "カ"; snap.is_native_conversion = true; }
+        else if (jp_mode == 3) { snap.mode_badge_utf8 = "ｶ"; snap.is_native_conversion = true; }
+        else { snap.mode_badge_utf8 = "A"; snap.is_native_conversion = false; }
+        return snap;
+    }
+
+    if (prim == LANG_KOREAN) {
+        snap.has_mode_badge = true;
+        apply_native_lang_texts("한");
+        bool kr_mode = g_last_kr_native.load(std::memory_order_relaxed);
+        DWORD_PTR open_st = 0;
+        DWORD_PTR conv_st = 0;
+        bool imm_ok = false;
+        query_imm(open_st, conv_st, imm_ok);
+        if (imm_ok && open_st != 0) {
+            kr_mode = (conv_st & 0x0001U) != 0;
+            g_last_kr_native.store(kr_mode, std::memory_order_relaxed);
+        }
+        snap.mode_badge_utf8 = kr_mode ? "한" : "A";
+        snap.is_native_conversion = kr_mode;
+        return snap;
+    }
+
+    snap.has_mode_badge = false;
+    snap.mode_badge_utf8.clear();
+    snap.is_native_conversion = false;
+    wchar_t iso[16]{};
+    if (GetLocaleInfoW(MAKELCID(lang_id, SORT_DEFAULT), LOCALE_SISO639LANGNAME, iso, static_cast<int>(std::size(iso))) > 0) {
+        for (wchar_t& c : iso) {
+            if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - L'a' + L'A');
+        }
+        apply_native_lang_texts(WideToUtf8(iso));
+    } else {
+        apply_native_lang_texts("ENG");
+    }
+    return snap;
+}
+
+void SystemControls::SwitchInputLanguageOverlay() noexcept {
+    SendWinChord(VK_SPACE);
+}
+
+void SystemControls::ToggleImeConversionMode(DWORD ignore_pid) noexcept {
+    HWND focus_hwnd = nullptr;
+    DWORD tid = 0;
+    HWND root_hwnd = ResolveActiveInputTargetWindow(ignore_pid, focus_hwnd, tid);
+    const HKL hkl = GetKeyboardLayout(tid);
+    const WORD prim = PRIMARYLANGID(LOWORD(reinterpret_cast<std::uintptr_t>(hkl)));
+
+    if (prim != LANG_CHINESE && prim != LANG_JAPANESE && prim != LANG_KOREAN) {
+        SendWinChord(VK_SPACE);
+        return;
+    }
+
+    const auto before = QueryActiveInputMethod(ignore_pid);
+
+    // 1. Try invoking Windows 11's native SystemTray.IMEButton directly over UIAutomation!
+    auto& uia_c = GetTrayImeUiaCache();
+    if (EnsureTrayImeUiaBound(uia_c) && uia_c.ime_btn) {
+        if (InvokeElementAction(uia_c.ime_btn.Get())) {
+            Sleep(25);
+            const auto after_uia = QueryActiveInputMethod(ignore_pid);
+            if (after_uia.mode_badge_utf8 != before.mode_badge_utf8) {
+                return;
+            }
+        }
+    }
+
+    // 2. Fallback: IMM32 WM_IME_CONTROL + TSF Left-Shift tap
+    HWND ime_wnd = focus_hwnd != nullptr ? ImmGetDefaultIMEWnd(focus_hwnd) : nullptr;
+    if (ime_wnd == nullptr && root_hwnd != nullptr && root_hwnd != focus_hwnd) {
+        ime_wnd = ImmGetDefaultIMEWnd(root_hwnd);
+    }
+
+    if (prim == LANG_JAPANESE) {
+        const int next_jp = before.is_native_conversion ? 0 : 1;
+        g_last_jp_mode.store(next_jp, std::memory_order_relaxed);
+        if (ime_wnd != nullptr && IsWindow(ime_wnd)) {
+            (void)SendMessageTimeoutW(ime_wnd, WM_IME_CONTROL, kImcSetOpenStatus, next_jp != 0 ? 1 : 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 25, nullptr);
+            if (next_jp != 0) {
+                (void)SendMessageTimeoutW(ime_wnd, WM_IME_CONTROL, kImcSetConversionMode, 0x0009, SMTO_ABORTIFHUNG | SMTO_NORMAL, 25, nullptr);
+            }
+        }
+    } else {
+        const bool next_native = !before.is_native_conversion;
+        if (prim == LANG_CHINESE) {
+            g_last_cn_native.store(next_native, std::memory_order_relaxed);
+        } else {
+            g_last_kr_native.store(next_native, std::memory_order_relaxed);
+        }
+
+        bool imm_changed = false;
+        if (ime_wnd != nullptr && IsWindow(ime_wnd)) {
+            DWORD_PTR open_st = 0;
+            DWORD_PTR conv_st = 0;
+            (void)SendMessageTimeoutW(ime_wnd, WM_IME_CONTROL, kImcGetOpenStatus, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 25, &open_st);
+            (void)SendMessageTimeoutW(ime_wnd, WM_IME_CONTROL, kImcGetConversionMode, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 25, &conv_st);
+            if (!next_native) {
+                (void)SendMessageTimeoutW(
+                    ime_wnd,
+                    WM_IME_CONTROL,
+                    kImcSetConversionMode,
+                    static_cast<LPARAM>(conv_st & ~static_cast<DWORD_PTR>(0x0001U)),
+                    SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                    25,
+                    nullptr);
+            } else {
+                (void)SendMessageTimeoutW(ime_wnd, WM_IME_CONTROL, kImcSetOpenStatus, 1, SMTO_ABORTIFHUNG | SMTO_NORMAL, 25, nullptr);
+                (void)SendMessageTimeoutW(
+                    ime_wnd,
+                    WM_IME_CONTROL,
+                    kImcSetConversionMode,
+                    static_cast<LPARAM>(conv_st | 0x0001U | 0x0400U),
+                    SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                    25,
+                    nullptr);
+            }
+            DWORD_PTR after_open = 0;
+            DWORD_PTR after_conv = 0;
+            (void)SendMessageTimeoutW(ime_wnd, WM_IME_CONTROL, kImcGetOpenStatus, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 25, &after_open);
+            (void)SendMessageTimeoutW(ime_wnd, WM_IME_CONTROL, kImcGetConversionMode, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 25, &after_conv);
+            if (after_open != 0 && (((after_conv & 0x0001U) != 0) == next_native) && after_conv != conv_st) {
+                imm_changed = true;
+            }
+        }
+
+        if (!imm_changed && prim == LANG_CHINESE && root_hwnd != nullptr && GetForegroundWindow() == root_hwnd) {
+            const WORD sc = static_cast<WORD>(MapVirtualKeyW(VK_LSHIFT, MAPVK_VK_TO_VSC));
+            INPUT tap[2]{};
+            tap[0].type = INPUT_KEYBOARD;
+            tap[0].ki.wVk = VK_LSHIFT;
+            tap[0].ki.wScan = sc;
+            tap[1].type = INPUT_KEYBOARD;
+            tap[1].ki.wVk = VK_LSHIFT;
+            tap[1].ki.wScan = sc;
+            tap[1].ki.dwFlags = KEYEVENTF_KEYUP;
+            SendInput(2, tap, sizeof(INPUT));
+            Sleep(18);
+        }
+    }
+}
+
+void SystemControls::OpenImeSettings(DWORD ignore_pid) noexcept {
+    HWND focus_hwnd = nullptr;
+    DWORD tid = 0;
+    (void)ResolveActiveInputTargetWindow(ignore_pid, focus_hwnd, tid);
+    const HKL hkl = GetKeyboardLayout(tid);
+    const WORD prim = PRIMARYLANGID(LOWORD(reinterpret_cast<std::uintptr_t>(hkl)));
+    const wchar_t* uri = L"ms-settings:typing";
+    if (prim == LANG_CHINESE) {
+        uri = L"ms-settings:regionlanguage-chsime-pinyin";
+    } else if (prim == LANG_JAPANESE) {
+        uri = L"ms-settings:regionlanguage-jpnime";
+    } else if (prim == LANG_KOREAN) {
+        uri = L"ms-settings:regionlanguage-korime";
+    }
+    ShellExecuteW(nullptr, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL);
+}
 
 std::vector<core::DockPinnedApp> SystemControls::DiscoverWindowsPinnedTaskbarApps() {
     std::vector<core::DockPinnedApp> out;

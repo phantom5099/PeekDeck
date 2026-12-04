@@ -235,8 +235,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmd_line, int) {
         return RunBenchmark(instance, report_path);
     }
 
-    peek::platform::UniqueHandle single_mutex(CreateMutexW(nullptr, TRUE, L"Local\\PeekDeck_SingleInstance_v1"));
+    std::wstring mutex_name = L"Local\\PeekDeck_SingleInstance_v1";
+    if (HDESK hdesk = GetThreadDesktop(GetCurrentThreadId()); hdesk != nullptr) {
+        wchar_t dname[64]{};
+        DWORD needed = 0;
+        if (GetUserObjectInformationW(hdesk, UOI_NAME, dname, sizeof(dname), &needed) && dname[0] != L'\0') {
+            for (wchar_t& ch : dname) {
+                if (ch == L'\\' || ch == L'/') ch = L'_';
+            }
+            mutex_name += L"_";
+            mutex_name += dname;
+        }
+    }
+    peek::platform::UniqueHandle single_mutex(CreateMutexW(nullptr, TRUE, mutex_name.c_str()));
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        peek::core::LogInfo("PeekDeck already running on this desktop; exiting duplicate launch.");
         return 0;
     }
 

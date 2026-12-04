@@ -47,6 +47,16 @@ struct BackgroundTrayApp {
     bool is_background_only{false}; // true when app is minimized/hidden to tray with no visible window
 };
 
+struct InputMethodSnapshot {
+    bool has_mode_badge{true};
+    std::string mode_badge_utf8{"中"};
+    std::string lang_line1_utf8{"拼"};
+    std::string lang_line2_utf8;
+    bool is_native_conversion{true};
+
+    bool operator==(const InputMethodSnapshot&) const = default;
+};
+
 class SystemControls {
 public:
     static SystemTelemetrySnapshot QueryTelemetry() noexcept;
@@ -78,6 +88,12 @@ public:
     static void OpenTaskbarSettings() noexcept;
 
     // Native Windows system-level actions for the bottom-right T1 System Command Flyout
+    static void DismissNativeShellFlyouts() noexcept;
+    [[nodiscard]] static bool IsNativeShellFlyoutOpen() noexcept;
+    [[nodiscard]] static InputMethodSnapshot QueryActiveInputMethod(DWORD ignore_pid) noexcept;
+    static void SwitchInputLanguageOverlay() noexcept;
+    static void ToggleImeConversionMode(DWORD ignore_pid) noexcept;
+    static void OpenImeSettings(DWORD ignore_pid) noexcept;
     static void LockScreen() noexcept;
     static void SleepSystem() noexcept;
     static void RestartSystem() noexcept;

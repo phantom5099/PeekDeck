@@ -261,6 +261,7 @@ core::Status DesktopCanvasWindow::Initialize(
     dock_cb.on_open_folder_stack = [this]() {
         context_menu_.Close();
         bottom_dock_.HideSystemFlyout();
+        platform::SystemControls::DismissNativeShellFlyouts();
         const std::size_t fav_idx = EnsureFavoritesDeckIndex();
         if (popup_.IsVisible() && !popup_.IsClosing() && popup_.ActiveDeckIndex() == fav_idx) {
             popup_.CloseAnimated();

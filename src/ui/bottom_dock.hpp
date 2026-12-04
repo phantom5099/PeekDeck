@@ -81,6 +81,8 @@ private:
         None = 0,
         ModeDot,
         TrayOverflow,
+        ImeMode,
+        ImeLang,
         ClockDate,
         QuickCluster,
         PowerBtn,
@@ -121,6 +123,7 @@ private:
 
     void RenderDock();
     void RenderStatus();
+    void RefreshInputMethodFast();
     void ShowHoverPreviewFor(std::size_t entry_idx, bool pinned_by_click = false);
     void ReflowAndPositionPreviewStrip();
     void ClosePreviewCardAt(std::size_t card_idx);
@@ -128,6 +131,7 @@ private:
     void RenderPreview();
 
     void OpenFlyout(FlyoutMode mode);
+    void SetPowerDropdownOpen(bool open);
     void RenderFlyout();
     void RenderQuickHubFlyout(ID2D1DeviceContext* dc, float w, float h);
     void RenderCalendarFlyout(ID2D1DeviceContext* dc, float w, float h);
@@ -171,11 +175,13 @@ private:
     std::vector<core::DockIconSlot> icon_slots_;
     core::DipRect folder_btn_rect_{};
     core::DipSize dock_card_dip_{340.0f, 62.0f};
-    core::DipSize status_card_dip_{264.0f, 50.0f};
+    core::DipSize status_card_dip_{327.0f, 50.0f};
 
     // Interactive zones inside Bottom-Right Status Capsule
     core::DipRect st_mode_rect_{};
     core::DipRect st_tray_rect_{};
+    core::DipRect st_ime_mode_rect_{};
+    core::DipRect st_ime_lang_rect_{};
     core::DipRect st_clock_rect_{};
     core::DipRect st_quick_rect_{};
     core::DipRect st_power_rect_{};
@@ -214,11 +220,19 @@ private:
     // Unified Zone-Aware Liquid Glass Flyout (QuickHub / Calendar / Power)
     FlyoutMode flyout_mode_{FlyoutMode::None};
     core::DipSize flyout_size_dip_{336.0f, 320.0f};
+    core::DipRect flyout_screen_card_dip_{};
+    bool flyout_prev_mouse_down_{false};
+    std::uint64_t flyout_opened_tick_{0};
     core::Spring1D flyout_spring_{0.0f, {380.0f, 36.0f, 1.0f, 0.002f, 0.002f}};
 
-    // Power flyout rects & state
-    std::array<core::DipRect, 8> power_btn_rects_{};
+    // Power flyout rects & state (5 system rows + merged expandable power dropdown button + 4 power actions)
+    std::array<core::DipRect, 5> power_sys_rects_{};
+    core::DipRect power_combo_rect_{};
+    std::array<core::DipRect, 4> power_drop_rects_{};
+    bool power_dropdown_open_{false};
+    bool hov_power_combo_{false};
     std::optional<std::size_t> hov_power_btn_;
+    std::optional<std::size_t> hov_power_drop_;
     std::optional<std::size_t> armed_danger_btn_;
 
     // QuickHub flyout rects & state
@@ -266,11 +280,14 @@ private:
 
     platform::SystemTelemetrySnapshot telemetry_{};
     platform::MediaSessionSnapshot media_{};
+    platform::InputMethodSnapshot ime_snapshot_{};
+    int ime_poll_div_{0};
     std::unordered_map<std::string, platform::ComPtr<ID2D1Bitmap1>> icon_cache_;
     core::Spring1D hover_spring_{0.0f, {300.0f, 30.0f, 1.0f, 0.002f, 0.002f}};
 
     platform::ComPtr<IDWriteTextFormat> icon_format_;
     platform::ComPtr<IDWriteTextFormat> tooltip_format_;
+    platform::ComPtr<IDWriteTextFormat> status_ime_format_;
     platform::ComPtr<IDWriteTextFormat> status_time_format_;
     platform::ComPtr<IDWriteTextFormat> status_date_format_;
     platform::ComPtr<IDWriteTextFormat> status_pct_format_;

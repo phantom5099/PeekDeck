@@ -38,6 +38,7 @@ constexpr UINT_PTR kTimerPreviewDismiss = 8102;
 constexpr UINT_PTR kTimerFlyoutLiveTick = 8103;
 constexpr UINT_PTR kTimerLivePeekDelay = 8104;
 constexpr UINT_PTR kTimerPreviewPinnedWatch = 8105;
+constexpr UINT_PTR kTimerFlyoutWatch = 8106;
 
 bool AnyMouseButtonDown() noexcept {
     return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
@@ -111,6 +112,7 @@ BottomDockBar::~BottomDockBar() {
     preview_items_.clear();
     if (sys_flyout_hwnd_ != nullptr && IsWindow(sys_flyout_hwnd_)) {
         KillTimer(sys_flyout_hwnd_, kTimerFlyoutLiveTick);
+        KillTimer(sys_flyout_hwnd_, kTimerFlyoutWatch);
         DestroyWindow(sys_flyout_hwnd_);
         sys_flyout_hwnd_ = nullptr;
     }
@@ -155,7 +157,7 @@ core::Status BottomDockBar::Create(
     const DWORD ex_noact = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
     const DWORD ex_act = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
     dock_hwnd_ = CreateWindowExW(ex_noact, kDockClass, L"PeekDeck Dock", WS_POPUP, 0, 0, 420, 140, nullptr, nullptr, instance_, this);
-    status_hwnd_ = CreateWindowExW(ex_noact, kStatusClass, L"PeekDeck Status", WS_POPUP, 0, 0, 320, 90, nullptr, nullptr, instance_, this);
+    status_hwnd_ = CreateWindowExW(ex_noact, kStatusClass, L"PeekDeck Status", WS_POPUP, 0, 0, 380, 90, nullptr, nullptr, instance_, this);
     preview_hwnd_ = CreateWindowExW(ex_noact, kPreviewClass, L"PeekDeck Preview", WS_POPUP, 0, 0, 290, 216, nullptr, nullptr, instance_, this);
     sys_flyout_hwnd_ = CreateWindowExW(ex_act, kSysFlyoutClass, L"PeekDeck Flyout", WS_POPUP, 0, 0, 380, 380, nullptr, nullptr, instance_, this);
 
@@ -170,7 +172,7 @@ core::Status BottomDockBar::Create(
     platform::DwmThumbnail::SetExcludedFromPeek(sys_flyout_hwnd_, true);
 
     PEEK_TRY(dock_surface_.Bind(*gfx_, dock_hwnd_, {420, 140}));
-    PEEK_TRY(status_surface_.Bind(*gfx_, status_hwnd_, {320, 90}));
+    PEEK_TRY(status_surface_.Bind(*gfx_, status_hwnd_, {380, 90}));
     PEEK_TRY(preview_surface_.Bind(*gfx_, preview_hwnd_, {290, 216}));
     PEEK_TRY(sys_flyout_surface_.Bind(*gfx_, sys_flyout_hwnd_, {380, 380}));
     PEEK_TRY(EnsureResources());
@@ -209,6 +211,10 @@ core::Status BottomDockBar::EnsureResources() {
     auto r2 = mk(L"Microsoft YaHei UI", 11.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
     if (!r2) return std::unexpected(std::move(r2.error()));
     tooltip_format_ = std::move(*r2);
+
+    auto r_ime = mk(L"Microsoft YaHei UI", 13.0f, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    if (!r_ime) return std::unexpected(std::move(r_ime.error()));
+    status_ime_format_ = std::move(*r_ime);
 
     auto r3 = mk(L"Segoe UI", 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     if (!r3) return std::unexpected(std::move(r3.error()));
@@ -324,6 +330,12 @@ void BottomDockBar::UpdateAutoDodge(POINT cursor_px) {
 
     if (!enabled_ || suppressed_) {
         return;
+    }
+
+    ++ime_poll_div_;
+    if (visible_ && ime_poll_div_ >= 2) {
+        ime_poll_div_ = 0;
+        RefreshInputMethodFast();
     }
 
     const core::PxRect mon = platform::DesktopHost::GetPrimaryMonitorRectPx();
@@ -470,10 +482,21 @@ void BottomDockBar::UpdateVisibility() noexcept {
     }
 }
 
+void BottomDockBar::RefreshInputMethodFast() {
+    const auto next = platform::SystemControls::QueryActiveInputMethod(GetCurrentProcessId());
+    if (next != ime_snapshot_) {
+        ime_snapshot_ = next;
+        if (visible_) {
+            RenderStatus();
+        }
+    }
+}
+
 void BottomDockBar::RefreshState() {
     if (!enabled_) return;
 
     telemetry_ = platform::SystemControls::QueryTelemetry();
+    ime_snapshot_ = platform::SystemControls::QueryActiveInputMethod(GetCurrentProcessId());
 
     struct PolledGroup {
         std::string key_lower;
@@ -638,9 +661,9 @@ void BottomDockBar::RepositionWindows() {
         : platform::DesktopHost::GetPrimaryWorkAreaPx();
     const core::DipRect area_dip = core::ToDip(area_px, dpi);
 
-    // Bottom-Right Liquid Glass Capsule (5 crisp zones: ModeDot | ^ Tray | 2-line Clock/Date | Wi-Fi+Vol+Bat% | Power)
+    // Bottom-Right Liquid Glass Capsule (Native Win11 side-by-side IME Mode + Language | 2-line Clock/Date | Wi-Fi+Vol+Bat% | Power)
     const bool has_bat = telemetry_.battery_percent >= 0;
-    const float st_w = has_bat ? 268.0f : 222.0f;
+    const float st_w = has_bat ? 327.0f : 281.0f;
     status_card_dip_ = {st_w, kStatusCardH};
 
     // Main Center Tahoe Liquid Glass Dock (pure running apps + right-side Favorites button)
@@ -917,6 +940,8 @@ void BottomDockBar::RenderDock() {
 BottomDockBar::StatusZone BottomDockBar::HitTestStatusZone(core::DipPoint pt) const noexcept {
     if (st_mode_rect_.Contains(pt)) return StatusZone::ModeDot;
     if (st_tray_rect_.Contains(pt)) return StatusZone::TrayOverflow;
+    if (st_ime_mode_rect_.width > 0.5f && st_ime_mode_rect_.Contains(pt)) return StatusZone::ImeMode;
+    if (st_ime_lang_rect_.Contains(pt)) return StatusZone::ImeLang;
     if (st_clock_rect_.Contains(pt)) return StatusZone::ClockDate;
     if (st_quick_rect_.Contains(pt)) return StatusZone::QuickCluster;
     if (st_power_rect_.Contains(pt)) return StatusZone::PowerBtn;
@@ -943,11 +968,18 @@ void BottomDockBar::RenderStatus() {
     dc->CreateSolidColorBrush(D2D1::ColorF(0.22f, 0.64f, 0.88f, 0.28f), &active_bg);
     dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.20f), &div_brush);
 
-    // Compute 5 distinct interactive zones with individual hover/active capsules
+    // Compute distinct interactive zones aligned with Native Windows 11 SystemTray
     const bool has_bat = telemetry_.battery_percent >= 0;
     st_mode_rect_ = {5.0f, 6.0f, 18.0f, h - 12.0f};
     st_tray_rect_ = {24.0f, 5.0f, 24.0f, h - 10.0f};
-    st_clock_rect_ = {50.0f, 4.0f, 62.0f, h - 8.0f};
+    if (ime_snapshot_.has_mode_badge && !ime_snapshot_.mode_badge_utf8.empty()) {
+        st_ime_mode_rect_ = {50.0f, 5.0f, 25.0f, h - 10.0f};
+        st_ime_lang_rect_ = {76.0f, 5.0f, 28.0f, h - 10.0f};
+    } else {
+        st_ime_mode_rect_ = {};
+        st_ime_lang_rect_ = {53.0f, 5.0f, 48.0f, h - 10.0f};
+    }
+    st_clock_rect_ = {109.0f, 4.0f, 62.0f, h - 8.0f};
     st_power_rect_ = {w - 34.0f, 5.0f, 29.0f, h - 10.0f};
     st_quick_rect_ = {st_clock_rect_.Right() + 5.0f, 4.0f, st_power_rect_.x - 8.0f - (st_clock_rect_.Right() + 5.0f), h - 8.0f};
 
@@ -975,7 +1007,57 @@ void BottomDockBar::RenderStatus() {
         ToD2D(st_tray_rect_),
         (tray_active || hov_status_zone_ == StatusZone::TrayOverflow) ? accent.Get() : text.Get());
 
-    // Zone 3: Two-line Clock + Short Date (Click -> Liquid Glass Calendar Flyout!)
+    // Zone 3: Native Windows 11 Side-by-Side Input Indicator (SystemTray.IMEButton + SystemTray.InputIndicatorButton)
+    if (st_ime_mode_rect_.width > 0.5f) {
+        if (hov_status_zone_ == StatusZone::ImeMode) {
+            dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(st_ime_mode_rect_), 8.0f, 8.0f), hover_bg.Get());
+        }
+        const std::wstring wmode = platform::Utf8ToWide(ime_snapshot_.mode_badge_utf8);
+        dc->DrawTextW(
+            wmode.c_str(),
+            static_cast<UINT32>(wmode.size()),
+            status_ime_format_.Get(),
+            ToD2D(st_ime_mode_rect_),
+            hov_status_zone_ == StatusZone::ImeMode ? accent.Get() : text.Get());
+    }
+
+    if (hov_status_zone_ == StatusZone::ImeLang) {
+        dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(st_ime_lang_rect_), 8.0f, 8.0f), hover_bg.Get());
+    }
+    const std::wstring wl1 = platform::Utf8ToWide(
+        ime_snapshot_.lang_line1_utf8.empty() ? "ENG" : ime_snapshot_.lang_line1_utf8);
+    if (!ime_snapshot_.lang_line2_utf8.empty()) {
+        const std::wstring wl2 = platform::Utf8ToWide(ime_snapshot_.lang_line2_utf8);
+        dc->DrawTextW(
+            wl1.c_str(),
+            static_cast<UINT32>(wl1.size()),
+            status_date_format_.Get(),
+            D2D1::RectF(st_ime_lang_rect_.x, st_ime_lang_rect_.y + 1.0f, st_ime_lang_rect_.Right(), st_ime_lang_rect_.y + 16.5f),
+            hov_status_zone_ == StatusZone::ImeLang ? accent.Get() : text.Get());
+        dc->DrawTextW(
+            wl2.c_str(),
+            static_cast<UINT32>(wl2.size()),
+            status_date_format_.Get(),
+            D2D1::RectF(st_ime_lang_rect_.x, st_ime_lang_rect_.y + 15.0f, st_ime_lang_rect_.Right(), st_ime_lang_rect_.Bottom() - 0.5f),
+            muted.Get());
+    } else {
+        const bool is_ascii_code = wl1.size() >= 2 && wl1[0] < 128U;
+        dc->DrawTextW(
+            wl1.c_str(),
+            static_cast<UINT32>(wl1.size()),
+            is_ascii_code ? status_time_format_.Get() : status_ime_format_.Get(),
+            ToD2D(st_ime_lang_rect_),
+            hov_status_zone_ == StatusZone::ImeLang ? accent.Get() : text.Get());
+    }
+
+    // Subtle divider between Native Input Indicator and Clock
+    dc->DrawLine(
+        D2D1::Point2F(106.5f, 12.0f),
+        D2D1::Point2F(106.5f, h - 12.0f),
+        div_brush.Get(),
+        0.75f);
+
+    // Zone 4: Two-line Clock + Short Date (Click -> Liquid Glass Calendar Flyout!)
     if (flyout_mode_ == FlyoutMode::Calendar) {
         dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(st_clock_rect_), 9.0f, 9.0f), active_bg.Get());
     } else if (hov_status_zone_ == StatusZone::ClockDate) {
@@ -1031,7 +1113,9 @@ void BottomDockBar::OpenFlyout(FlyoutMode mode) {
     }
 
     HideHoverPreview();
+    platform::SystemControls::DismissNativeShellFlyouts();
     telemetry_ = platform::SystemControls::QueryTelemetry();
+    ime_snapshot_ = platform::SystemControls::QueryActiveInputMethod(GetCurrentProcessId());
     if (mode == FlyoutMode::QuickHub) {
         media_ = platform::SystemControls::QueryMediaSession();
         const float h = media_.has_session ? 366.0f : 284.0f;
@@ -1056,7 +1140,8 @@ void BottomDockBar::OpenFlyout(FlyoutMode mode) {
         flyout_size_dip_ = {252.0f, std::clamp(40.0f + grid_h + 18.0f, 114.0f, 340.0f)};
     } else {
         // P1: macOS Tahoe Apple-Menu-Style Vertical Liquid Glass System & Power Menu
-        flyout_size_dip_ = {244.0f, 304.0f};
+        power_dropdown_open_ = false;
+        flyout_size_dip_ = {248.0f, 240.0f};
     }
 
     const float dpi = status_surface_.DpiScale();
@@ -1070,6 +1155,8 @@ void BottomDockBar::OpenFlyout(FlyoutMode mode) {
     const float fx = std::clamp(st_right_dip - flyout_size_dip_.width, area_dip.Left() + 12.0f, area_dip.Right() - flyout_size_dip_.width - 12.0f);
     const float fy = std::max(area_dip.Top() + 12.0f, st_top_dip - flyout_size_dip_.height - 12.0f);
 
+    flyout_screen_card_dip_ = {fx, fy, flyout_size_dip_.width, flyout_size_dip_.height};
+
     const core::DipRect outer{
         fx - kPadShadow,
         fy - kPadShadow,
@@ -1078,12 +1165,14 @@ void BottomDockBar::OpenFlyout(FlyoutMode mode) {
     };
     const core::PxRect outer_px = core::ToPx(outer, dpi);
 
-    SetWindowPos(sys_flyout_hwnd_, HWND_TOPMOST, outer_px.x, outer_px.y, outer_px.width, outer_px.height, SWP_SHOWWINDOW);
+    SetWindowPos(sys_flyout_hwnd_, HWND_TOPMOST, outer_px.x, outer_px.y, outer_px.width, outer_px.height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     (void)sys_flyout_surface_.Resize({outer_px.width, outer_px.height});
     sys_flyout_surface_.SetGlassCardRect({kPadShadow, kPadShadow, flyout_size_dip_.width, flyout_size_dip_.height}, 18.0f);
 
     flyout_mode_ = mode;
     hov_power_btn_.reset();
+    hov_power_combo_ = false;
+    hov_power_drop_.reset();
     armed_danger_btn_.reset();
     hov_qh_tile_.reset();
     hov_qh_media_.reset();
@@ -1106,25 +1195,115 @@ void BottomDockBar::OpenFlyout(FlyoutMode mode) {
     } else {
         KillTimer(sys_flyout_hwnd_, kTimerFlyoutLiveTick);
     }
+    flyout_prev_mouse_down_ = AnyMouseButtonDown();
+    flyout_opened_tick_ = GetTickCount64();
+    SetTimer(sys_flyout_hwnd_, kTimerFlyoutWatch, 35, nullptr);
 
     flyout_spring_.SnapTo(0.0f);
     flyout_spring_.SetTarget(1.0f);
     sys_flyout_surface_.SetVisualTransform(0.95f, static_cast<float>(outer_px.width) * 0.5f, static_cast<float>(outer_px.height), 0.0f);
 
-    SetForegroundWindow(sys_flyout_hwnd_);
-    SetFocus(sys_flyout_hwnd_);
+    platform::WindowTracker::ActivateWindow(sys_flyout_hwnd_);
+    if (GetForegroundWindow() == sys_flyout_hwnd_) {
+        SetFocus(sys_flyout_hwnd_);
+    }
     RenderStatus();
     RenderFlyout();
+}
+
+void BottomDockBar::SetPowerDropdownOpen(bool open) {
+    if (flyout_mode_ != FlyoutMode::Power || power_dropdown_open_ == open) {
+        return;
+    }
+    power_dropdown_open_ = open;
+    armed_danger_btn_.reset();
+    hov_power_drop_.reset();
+    flyout_size_dip_ = {248.0f, open ? 372.0f : 240.0f};
+
+    const float dpi = status_surface_.DpiScale();
+    RECT st_rc{};
+    GetWindowRect(status_hwnd_, &st_rc);
+    const float st_right_dip = static_cast<float>(st_rc.right) / dpi - kPadShadow;
+    const float st_top_dip = static_cast<float>(st_rc.top) / dpi + kPadShadow;
+
+    const core::PxRect area_px = platform::DesktopHost::GetPrimaryMonitorRectPx();
+    const core::DipRect area_dip = core::ToDip(area_px, dpi);
+    const float fx = std::clamp(
+        st_right_dip - flyout_size_dip_.width,
+        area_dip.Left() + 12.0f,
+        area_dip.Right() - flyout_size_dip_.width - 12.0f);
+    const float fy = std::max(
+        area_dip.Top() + 12.0f,
+        st_top_dip - flyout_size_dip_.height - 12.0f);
+
+    flyout_screen_card_dip_ = {fx, fy, flyout_size_dip_.width, flyout_size_dip_.height};
+    const core::DipRect outer{
+        fx - kPadShadow,
+        fy - kPadShadow,
+        flyout_size_dip_.width + kPadShadow * 2.0f,
+        flyout_size_dip_.height + kPadShadow * 2.0f,
+    };
+    const core::PxRect outer_px = core::ToPx(outer, dpi);
+
+    SetWindowPos(
+        sys_flyout_hwnd_,
+        HWND_TOPMOST,
+        outer_px.x,
+        outer_px.y,
+        outer_px.width,
+        outer_px.height,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    (void)sys_flyout_surface_.Resize({outer_px.width, outer_px.height});
+    sys_flyout_surface_.SetGlassCardRect(
+        {kPadShadow, kPadShadow, flyout_size_dip_.width, flyout_size_dip_.height},
+        18.0f);
+
+    const float p = std::clamp(flyout_spring_.Value(), 0.0f, 1.0f);
+    sys_flyout_surface_.SetVisualTransform(
+        0.95f + 0.05f * p,
+        static_cast<float>(outer_px.width) * 0.5f,
+        static_cast<float>(outer_px.height),
+        p);
+
+    RenderFlyout();
+    POINT cur{};
+    if (GetCursorPos(&cur)) {
+        ScreenToClient(sys_flyout_hwnd_, &cur);
+        const core::DipPoint raw = core::ToDip(core::PxPoint{cur.x, cur.y}, sys_flyout_surface_.DpiScale());
+        const core::DipPoint pt{raw.x - kPadShadow, raw.y - kPadShadow};
+        hov_power_btn_.reset();
+        for (std::size_t i = 0; i < power_sys_rects_.size(); ++i) {
+            if (power_sys_rects_[i].Contains(pt)) {
+                hov_power_btn_ = i;
+                break;
+            }
+        }
+        hov_power_combo_ = power_combo_rect_.Contains(pt);
+        hov_power_drop_.reset();
+        if (power_dropdown_open_) {
+            for (std::size_t i = 0; i < power_drop_rects_.size(); ++i) {
+                if (power_drop_rects_[i].Contains(pt)) {
+                    hov_power_drop_ = i;
+                    break;
+                }
+            }
+        }
+        RenderFlyout();
+    }
 }
 
 void BottomDockBar::HideSystemFlyout() noexcept {
     if (flyout_mode_ == FlyoutMode::None) return;
     flyout_mode_ = FlyoutMode::None;
     active_slider_ = DragSlider::None;
+    power_dropdown_open_ = false;
+    hov_power_combo_ = false;
+    hov_power_drop_.reset();
     armed_danger_btn_.reset();
     flyout_spring_.SnapTo(0.0f);
     if (sys_flyout_hwnd_) {
         KillTimer(sys_flyout_hwnd_, kTimerFlyoutLiveTick);
+        KillTimer(sys_flyout_hwnd_, kTimerFlyoutWatch);
         ShowWindow(sys_flyout_hwnd_, SW_HIDE);
     }
     if (visible_) {
@@ -1454,11 +1633,17 @@ void BottomDockBar::RenderCalendarFlyout(ID2D1DeviceContext* dc, float w, float 
 
 void BottomDockBar::RenderPowerFlyout(ID2D1DeviceContext* dc, float w, float h) {
     (void)h;
-    platform::ComPtr<ID2D1SolidColorBrush> hov_blue, hov_border, danger_armed_bg, danger_ring, text, muted, shortcut_b, div_b;
+    platform::ComPtr<ID2D1SolidColorBrush> hov_blue, hov_border, combo_bg, combo_open_bg, tray_well_bg, tray_well_border;
+    platform::ComPtr<ID2D1SolidColorBrush> danger_armed_bg, danger_ring, accent, text, muted, shortcut_b, div_b;
     dc->CreateSolidColorBrush(D2D1::ColorF(0.20f, 0.56f, 0.90f, 0.44f), &hov_blue);
     dc->CreateSolidColorBrush(D2D1::ColorF(0.45f, 0.80f, 1.0f, 0.34f), &hov_border);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.065f), &combo_bg);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.16f, 0.50f, 0.84f, 0.34f), &combo_open_bg);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.03f, 0.05f, 0.10f, 0.58f), &tray_well_bg);
+    dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f), &tray_well_border);
     dc->CreateSolidColorBrush(D2D1::ColorF(0.88f, 0.24f, 0.28f, 0.82f), &danger_armed_bg);
     dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.56f, 0.56f, 0.90f), &danger_ring);
+    dc->CreateSolidColorBrush(D2D1::ColorF(0.30f, 0.86f, 1.0f, 0.98f), &accent);
     dc->CreateSolidColorBrush(D2D1::ColorF(0.97f, 0.98f, 1.0f, 0.98f), &text);
     dc->CreateSolidColorBrush(D2D1::ColorF(0.74f, 0.81f, 0.92f, 0.78f), &muted);
     dc->CreateSolidColorBrush(D2D1::ColorF(0.68f, 0.76f, 0.88f, 0.62f), &shortcut_b);
@@ -1486,41 +1671,175 @@ void BottomDockBar::RenderPowerFlyout(ID2D1DeviceContext* dc, float w, float h) 
     dc->DrawLine(D2D1::Point2F(12.0f, y), D2D1::Point2F(w - 12.0f, y), div_b.Get(), 0.75f);
     y += 5.0f;
 
-    struct AppleMenuRow {
-        const wchar_t* glyph;
+    // 2. Five System Action Rows (starting with Start Menu button to open Native Windows 11 Start Menu!)
+    struct SysMenuRow {
+        const wchar_t* glyph; // empty -> draw crisp Windows 11 4-squares Start emblem
         const wchar_t* label;
-        const wchar_t* armed_label;
         const wchar_t* shortcut;
-        bool destructive;
-        bool divider_after;
     };
-    const AppleMenuRow rows[8] = {
-        {L"\uE713", L"系统设置...", L"系统设置...", L"Win+I", false, false},
-        {L"\uE9D9", L"任务管理器", L"任务管理器", L"Ctrl+Shift+Esc", false, false},
-        {L"\uE756", L"终端", L"终端", L"", false, false},
-        {L"\uE8AB", L"切换原生桌面", L"切换原生桌面", L"Ctrl+Alt+D", false, true},
-        {L"\uE708", L"睡眠", L"睡眠", L"", false, false},
-        {L"\uE777", L"重新启动...", L"再次点击确认重启", L"", true, false},
-        {L"\uE7E8", L"关机...", L"再次点击确认关机", L"", true, true},
-        {L"\uE72E", L"锁定屏幕", L"锁定屏幕", L"Win+L", false, false},
+    const SysMenuRow sys_rows[5] = {
+        {L"", L"开始菜单", L"Win"},
+        {L"\uE713", L"系统设置...", L"Win+I"},
+        {L"\uE9D9", L"任务管理器", L"Ctrl+Shift+Esc"},
+        {L"\uE756", L"终端", L""},
+        {L"\uE8AB", L"切换原生桌面", L"Ctrl+Alt+D"},
     };
 
     constexpr float kRowPadX = 6.0f;
     constexpr float kRowH = 29.0f;
 
-    for (std::size_t i = 0; i < 8; ++i) {
-        power_btn_rects_[i] = {kRowPadX, y, w - kRowPadX * 2.0f, kRowH};
-        const D2D1_RECT_F rc = ToD2D(power_btn_rects_[i]);
+    for (std::size_t i = 0; i < 5; ++i) {
+        power_sys_rects_[i] = {kRowPadX, y, w - kRowPadX * 2.0f, kRowH};
+        const D2D1_RECT_F rc = ToD2D(power_sys_rects_[i]);
         const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rc, 7.5f, 7.5f);
-
         const bool hov = hov_power_btn_.has_value() && *hov_power_btn_ == i;
+
+        if (hov) {
+            dc->FillRoundedRectangle(rr, hov_blue.Get());
+            dc->DrawRoundedRectangle(rr, hov_border.Get(), 0.75f);
+        }
+
+        if (sys_rows[i].glyph[0] == L'\0') {
+            // Crisp Windows 11 2x2 rounded 4-squares Start emblem matching Segoe Fluent Icons stroke weight
+            const float cx = rc.left + 17.0f;
+            const float cy = (rc.top + rc.bottom) * 0.5f;
+            constexpr float sq = 5.0f;
+            constexpr float gap = 1.6f;
+            ID2D1Brush* sb = hov ? accent.Get() : text.Get();
+            for (int r = 0; r < 2; ++r) {
+                for (int c = 0; c < 2; ++c) {
+                    const float sx = cx - sq - gap * 0.5f + static_cast<float>(c) * (sq + gap);
+                    const float sy = cy - sq - gap * 0.5f + static_cast<float>(r) * (sq + gap);
+                    dc->DrawRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(sx, sy, sx + sq, sy + sq), 1.15f, 1.15f),
+                        sb,
+                        1.15f);
+                }
+            }
+        } else {
+            dc->DrawTextW(
+                sys_rows[i].glyph,
+                1,
+                status_icon_format_.Get(),
+                D2D1::RectF(rc.left + 6.0f, rc.top, rc.left + 28.0f, rc.bottom),
+                text.Get());
+        }
+
+        const float shortcut_reserve = (sys_rows[i].shortcut[0] != L'\0') ? 88.0f : 8.0f;
+        dc->DrawTextW(
+            sys_rows[i].label,
+            static_cast<UINT32>(wcslen(sys_rows[i].label)),
+            preview_title_format_.Get(),
+            D2D1::RectF(rc.left + 31.0f, rc.top, rc.right - shortcut_reserve, rc.bottom),
+            text.Get());
+
+        if (sys_rows[i].shortcut[0] != L'\0') {
+            status_pct_format_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            dc->DrawTextW(
+                sys_rows[i].shortcut,
+                static_cast<UINT32>(wcslen(sys_rows[i].shortcut)),
+                status_pct_format_.Get(),
+                D2D1::RectF(rc.right - 92.0f, rc.top, rc.right - 9.0f, rc.bottom),
+                hov ? text.Get() : shortcut_b.Get());
+            status_pct_format_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+
+        y += kRowH + 1.0f;
+    }
+
+    y += 3.5f;
+    dc->DrawLine(D2D1::Point2F(12.0f, y), D2D1::Point2F(w - 12.0f, y), div_b.Get(), 0.75f);
+    y += 5.5f;
+
+    // 3. Merged Power Dropdown Selector Button (collapses Sleep / Restart / Shutdown / Lock into 1 dropdown button!)
+    power_combo_rect_ = {kRowPadX, y, w - kRowPadX * 2.0f, 31.0f};
+    {
+        const D2D1_RECT_F crc = ToD2D(power_combo_rect_);
+        const D2D1_ROUNDED_RECT crr = D2D1::RoundedRect(crc, 8.5f, 8.5f);
+        if (hov_power_combo_) {
+            dc->FillRoundedRectangle(crr, hov_blue.Get());
+            dc->DrawRoundedRectangle(crr, hov_border.Get(), 0.9f);
+        } else if (power_dropdown_open_) {
+            dc->FillRoundedRectangle(crr, combo_open_bg.Get());
+            dc->DrawRoundedRectangle(crr, hov_border.Get(), 0.85f);
+        } else {
+            dc->FillRoundedRectangle(crr, combo_bg.Get());
+            dc->DrawRoundedRectangle(crr, div_b.Get(), 0.8f);
+        }
+
+        const wchar_t pwr_g[] = L"\uE7E8";
+        dc->DrawTextW(
+            pwr_g,
+            1,
+            status_icon_format_.Get(),
+            D2D1::RectF(crc.left + 6.0f, crc.top, crc.left + 28.0f, crc.bottom),
+            (power_dropdown_open_ || hov_power_combo_) ? accent.Get() : text.Get());
+
+        const wchar_t combo_lbl[] = L"电源选项";
+        dc->DrawTextW(
+            combo_lbl,
+            static_cast<UINT32>(wcslen(combo_lbl)),
+            preview_title_format_.Get(),
+            D2D1::RectF(crc.left + 31.0f, crc.top, crc.right - 96.0f, crc.bottom),
+            text.Get());
+
+        const wchar_t* hint_lbl = power_dropdown_open_ ? L"收起" : L"关机 / 睡眠";
+        status_pct_format_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        dc->DrawTextW(
+            hint_lbl,
+            static_cast<UINT32>(wcslen(hint_lbl)),
+            status_pct_format_.Get(),
+            D2D1::RectF(crc.right - 102.0f, crc.top, crc.right - 25.0f, crc.bottom),
+            hov_power_combo_ ? text.Get() : shortcut_b.Get());
+        status_pct_format_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        const wchar_t chev_g[] = {power_dropdown_open_ ? L'\uE70E' : L'\uE70D', L'\0'};
+        dc->DrawTextW(
+            chev_g,
+            1,
+            status_icon_format_.Get(),
+            D2D1::RectF(crc.right - 24.0f, crc.top, crc.right - 5.0f, crc.bottom),
+            (power_dropdown_open_ || hov_power_combo_) ? accent.Get() : muted.Get());
+    }
+
+    if (!power_dropdown_open_) {
+        power_drop_rects_ = {};
+        return;
+    }
+
+    // 4. Expanded Dropdown Menu Well: Sleep / Restart / Shutdown / Lock Screen
+    y += 31.0f + 5.0f;
+    const core::DipRect well_rc{kRowPadX, y, w - kRowPadX * 2.0f, 127.0f};
+    dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(well_rc), 10.0f, 10.0f), tray_well_bg.Get());
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(ToD2D(well_rc), 10.0f, 10.0f), tray_well_border.Get(), 0.85f);
+
+    struct DropActionRow {
+        const wchar_t* glyph;
+        const wchar_t* label;
+        const wchar_t* armed_label;
+        const wchar_t* shortcut;
+        bool destructive;
+    };
+    const DropActionRow drop_rows[4] = {
+        {L"\uE708", L"睡眠", L"睡眠", L"", false},
+        {L"\uE777", L"重新启动...", L"再次点击确认重启", L"", true},
+        {L"\uE7E8", L"关机...", L"再次点击确认关机", L"", true},
+        {L"\uE72E", L"锁定屏幕", L"锁定屏幕", L"Win+L", false},
+    };
+
+    float dy = well_rc.y + 4.0f;
+    for (std::size_t i = 0; i < 4; ++i) {
+        power_drop_rects_[i] = {well_rc.x + 4.0f, dy, well_rc.width - 8.0f, kRowH};
+        const D2D1_RECT_F rc = ToD2D(power_drop_rects_[i]);
+        const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rc, 7.0f, 7.0f);
+
+        const bool hov = hov_power_drop_.has_value() && *hov_power_drop_ == i;
         const bool armed = armed_danger_btn_.has_value() && *armed_danger_btn_ == i;
 
         if (armed) {
             dc->FillRoundedRectangle(rr, danger_armed_bg.Get());
             dc->DrawRoundedRectangle(rr, danger_ring.Get(), 0.9f);
-        } else if (hov && rows[i].destructive) {
-            // Signature P1 Tahoe Blue -> Warm Coral hover pill for Restart / Shut Down
+        } else if (hov && drop_rows[i].destructive) {
             const D2D1_GRADIENT_STOP stops[2] = {
                 {0.0f, D2D1::ColorF(0.22f, 0.56f, 0.80f, 0.64f)},
                 {1.0f, D2D1::ColorF(0.92f, 0.43f, 0.39f, 0.74f)},
@@ -1542,38 +1861,33 @@ void BottomDockBar::RenderPowerFlyout(ID2D1DeviceContext* dc, float w, float h) 
         }
 
         dc->DrawTextW(
-            rows[i].glyph,
+            drop_rows[i].glyph,
             1,
             status_icon_format_.Get(),
-            D2D1::RectF(rc.left + 6.0f, rc.top, rc.left + 28.0f, rc.bottom),
+            D2D1::RectF(rc.left + 5.0f, rc.top, rc.left + 26.0f, rc.bottom),
             text.Get());
 
-        const wchar_t* lbl = armed ? rows[i].armed_label : rows[i].label;
-        const float shortcut_reserve = (rows[i].shortcut[0] != L'\0' && !armed) ? 88.0f : 8.0f;
+        const wchar_t* lbl = armed ? drop_rows[i].armed_label : drop_rows[i].label;
+        const float shortcut_reserve = (drop_rows[i].shortcut[0] != L'\0' && !armed) ? 62.0f : 8.0f;
         dc->DrawTextW(
             lbl,
             static_cast<UINT32>(wcslen(lbl)),
             preview_title_format_.Get(),
-            D2D1::RectF(rc.left + 31.0f, rc.top, rc.right - shortcut_reserve, rc.bottom),
+            D2D1::RectF(rc.left + 29.0f, rc.top, rc.right - shortcut_reserve, rc.bottom),
             text.Get());
 
-        if (rows[i].shortcut[0] != L'\0' && !armed) {
+        if (drop_rows[i].shortcut[0] != L'\0' && !armed) {
             status_pct_format_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
             dc->DrawTextW(
-                rows[i].shortcut,
-                static_cast<UINT32>(wcslen(rows[i].shortcut)),
+                drop_rows[i].shortcut,
+                static_cast<UINT32>(wcslen(drop_rows[i].shortcut)),
                 status_pct_format_.Get(),
-                D2D1::RectF(rc.right - 92.0f, rc.top, rc.right - 9.0f, rc.bottom),
+                D2D1::RectF(rc.right - 66.0f, rc.top, rc.right - 8.0f, rc.bottom),
                 hov ? text.Get() : shortcut_b.Get());
             status_pct_format_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
 
-        y += kRowH + 1.0f;
-        if (rows[i].divider_after) {
-            y += 3.5f;
-            dc->DrawLine(D2D1::Point2F(12.0f, y), D2D1::Point2F(w - 12.0f, y), div_b.Get(), 0.75f);
-            y += 4.5f;
-        }
+        dy += kRowH + 1.0f;
     }
 }
 
@@ -2213,6 +2527,7 @@ LRESULT BottomDockBar::HandleStatusMessage(UINT msg, WPARAM wp, LPARAM lp) noexc
                 switch (HitTestStatusZone(pt)) {
                     case StatusZone::ModeDot:
                         HideSystemFlyout();
+                        platform::SystemControls::DismissNativeShellFlyouts();
                         if (callbacks_.on_show_desktop) callbacks_.on_show_desktop();
                         break;
                     case StatusZone::TrayOverflow:
@@ -2224,6 +2539,15 @@ LRESULT BottomDockBar::HandleStatusMessage(UINT msg, WPARAM wp, LPARAM lp) noexc
                             HideSystemFlyout();
                             RenderStatus();
                         }
+                        break;
+                    case StatusZone::ImeMode:
+                        platform::SystemControls::ToggleImeConversionMode(GetCurrentProcessId());
+                        RefreshInputMethodFast();
+                        break;
+                    case StatusZone::ImeLang:
+                        HideSystemFlyout();
+                        platform::SystemControls::DismissNativeShellFlyouts();
+                        platform::SystemControls::SwitchInputLanguageOverlay();
                         break;
                     case StatusZone::ClockDate:
                         OpenFlyout(FlyoutMode::Calendar);
@@ -2248,11 +2572,18 @@ LRESULT BottomDockBar::HandleStatusMessage(UINT msg, WPARAM wp, LPARAM lp) noexc
                     case StatusZone::TrayOverflow:
                         OpenFlyout(FlyoutMode::BackgroundApps);
                         break;
+                    case StatusZone::ImeMode:
+                    case StatusZone::ImeLang:
+                        HideSystemFlyout();
+                        platform::SystemControls::DismissNativeShellFlyouts();
+                        platform::SystemControls::OpenImeSettings(GetCurrentProcessId());
+                        break;
                     case StatusZone::QuickCluster:
                         OpenFlyout(FlyoutMode::QuickHub);
                         break;
                     case StatusZone::PowerBtn:
                         HideSystemFlyout();
+                        platform::SystemControls::DismissNativeShellFlyouts();
                         platform::SystemControls::OpenNativePowerUserMenu();
                         break;
                     default:
@@ -2411,11 +2742,8 @@ LRESULT BottomDockBar::HandlePreviewMessage(UINT msg, WPARAM wp, LPARAM lp) noex
 LRESULT BottomDockBar::HandleSysFlyoutMessage(UINT msg, WPARAM wp, LPARAM lp) noexcept {
     try {
         switch (msg) {
-            case WM_ACTIVATE:
-                if (LOWORD(wp) == WA_INACTIVE && flyout_mode_ != FlyoutMode::None) {
-                    HideSystemFlyout();
-                }
-                return 0;
+            case WM_MOUSEACTIVATE:
+                return MA_NOACTIVATE;
 
             case WM_TIMER:
                 if (wp == kTimerFlyoutLiveTick && flyout_mode_ != FlyoutMode::None) {
@@ -2426,6 +2754,45 @@ LRESULT BottomDockBar::HandleSysFlyoutMessage(UINT msg, WPARAM wp, LPARAM lp) no
                     RenderFlyout();
                     return 0;
                 }
+                if (wp == kTimerFlyoutWatch && flyout_mode_ != FlyoutMode::None) {
+                    if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
+                        HideSystemFlyout();
+                        return 0;
+                    }
+                    if (GetTickCount64() - flyout_opened_tick_ >= 350ULL &&
+                        platform::SystemControls::IsNativeShellFlyoutOpen()) {
+                        HideSystemFlyout();
+                        return 0;
+                    }
+                    const bool cur_down = AnyMouseButtonDown();
+                    if (cur_down && !flyout_prev_mouse_down_ && active_slider_ == DragSlider::None) {
+                        POINT pt{};
+                        if (GetCursorPos(&pt)) {
+                            const float dpi = sys_flyout_surface_.DpiScale();
+                            const core::DipPoint p_dip = core::ToDip(core::PxPoint{pt.x, pt.y}, dpi);
+                            const bool in_flyout = flyout_screen_card_dip_.Contains(p_dip);
+                            bool in_status = false;
+                            if (!in_flyout && status_hwnd_ != nullptr) {
+                                RECT src{};
+                                if (GetWindowRect(status_hwnd_, &src)) {
+                                    const core::DipRect st_card_screen{
+                                        static_cast<float>(src.left) / dpi + kPadShadow,
+                                        static_cast<float>(src.top) / dpi + kPadShadow,
+                                        status_card_dip_.width,
+                                        status_card_dip_.height,
+                                    };
+                                    in_status = st_card_screen.Contains(p_dip);
+                                }
+                            }
+                            if (!in_flyout && !in_status) {
+                                HideSystemFlyout();
+                                return 0;
+                            }
+                        }
+                    }
+                    flyout_prev_mouse_down_ = cur_down;
+                    return 0;
+                }
                 break;
 
             case WM_KEYDOWN:
@@ -2433,10 +2800,10 @@ LRESULT BottomDockBar::HandleSysFlyoutMessage(UINT msg, WPARAM wp, LPARAM lp) no
                     HideSystemFlyout();
                 } else if (flyout_mode_ == FlyoutMode::Power) {
                     if (wp == VK_DOWN) {
-                        hov_power_btn_ = hov_power_btn_.has_value() ? ((*hov_power_btn_ + 1) % 8) : 0;
+                        hov_power_btn_ = hov_power_btn_.has_value() ? ((*hov_power_btn_ + 1) % 5) : 0;
                         RenderFlyout();
                     } else if (wp == VK_UP) {
-                        hov_power_btn_ = hov_power_btn_.has_value() ? ((*hov_power_btn_ + 7) % 8) : 7;
+                        hov_power_btn_ = hov_power_btn_.has_value() ? ((*hov_power_btn_ + 4) % 5) : 4;
                         RenderFlyout();
                     }
                 }
@@ -2487,11 +2854,20 @@ LRESULT BottomDockBar::HandleSysFlyoutMessage(UINT msg, WPARAM wp, LPARAM lp) no
 
                 if (flyout_mode_ == FlyoutMode::Power) {
                     std::optional<std::size_t> nh;
-                    for (std::size_t i = 0; i < power_btn_rects_.size(); ++i) {
-                        if (power_btn_rects_[i].Contains(pt)) { nh = i; break; }
+                    for (std::size_t i = 0; i < power_sys_rects_.size(); ++i) {
+                        if (power_sys_rects_[i].Contains(pt)) { nh = i; break; }
                     }
-                    if (nh != hov_power_btn_) {
+                    const bool nc = power_combo_rect_.Contains(pt);
+                    std::optional<std::size_t> nd;
+                    if (power_dropdown_open_) {
+                        for (std::size_t i = 0; i < power_drop_rects_.size(); ++i) {
+                            if (power_drop_rects_[i].Contains(pt)) { nd = i; break; }
+                        }
+                    }
+                    if (nh != hov_power_btn_ || nc != hov_power_combo_ || nd != hov_power_drop_) {
                         hov_power_btn_ = nh;
+                        hov_power_combo_ = nc;
+                        hov_power_drop_ = nd;
                         RenderFlyout();
                     }
                 } else if (flyout_mode_ == FlyoutMode::QuickHub) {
@@ -2566,26 +2942,43 @@ LRESULT BottomDockBar::HandleSysFlyoutMessage(UINT msg, WPARAM wp, LPARAM lp) no
                 const core::DipPoint pt{raw.x - kPadShadow, raw.y - kPadShadow};
 
                 if (flyout_mode_ == FlyoutMode::Power) {
-                    for (std::size_t i = 0; i < power_btn_rects_.size(); ++i) {
-                        if (!power_btn_rects_[i].Contains(pt)) continue;
-                        if (i == 5 || i == 6) {
-                            if (!armed_danger_btn_.has_value() || *armed_danger_btn_ != i) {
-                                armed_danger_btn_ = i;
-                                RenderFlyout();
+                    for (std::size_t i = 0; i < power_sys_rects_.size(); ++i) {
+                        if (!power_sys_rects_[i].Contains(pt)) continue;
+                        HideSystemFlyout();
+                        if (i == 0) platform::SystemControls::OpenNativeStartMenu();
+                        else if (i == 1) (void)platform::ShellScanner::OpenWindowsSettings("ms-settings:");
+                        else if (i == 2) platform::SystemControls::OpenTaskManager();
+                        else if (i == 3) (void)platform::ShellScanner::OpenTerminalAtDesktop();
+                        else if (i == 4 && callbacks_.on_toggle_desktop_mode) callbacks_.on_toggle_desktop_mode();
+                        return 0;
+                    }
+                    if (power_combo_rect_.Contains(pt)) {
+                        SetPowerDropdownOpen(!power_dropdown_open_);
+                        return 0;
+                    }
+                    if (power_dropdown_open_) {
+                        for (std::size_t i = 0; i < power_drop_rects_.size(); ++i) {
+                            if (!power_drop_rects_[i].Contains(pt)) continue;
+                            if (i == 1 || i == 2) {
+                                if (!armed_danger_btn_.has_value() || *armed_danger_btn_ != i) {
+                                    armed_danger_btn_ = i;
+                                    RenderFlyout();
+                                    return 0;
+                                }
+                                HideSystemFlyout();
+                                if (i == 1) platform::SystemControls::RestartSystem();
+                                else platform::SystemControls::ShutdownSystem();
                                 return 0;
                             }
                             HideSystemFlyout();
-                            if (i == 5) platform::SystemControls::RestartSystem();
-                            else platform::SystemControls::ShutdownSystem();
+                            if (i == 0) platform::SystemControls::SleepSystem();
+                            else if (i == 3) platform::SystemControls::LockScreen();
                             return 0;
                         }
-                        HideSystemFlyout();
-                        if (i == 0) (void)platform::ShellScanner::OpenWindowsSettings("ms-settings:");
-                        else if (i == 1) platform::SystemControls::OpenTaskManager();
-                        else if (i == 2) (void)platform::ShellScanner::OpenTerminalAtDesktop();
-                        else if (i == 3 && callbacks_.on_toggle_desktop_mode) callbacks_.on_toggle_desktop_mode();
-                        else if (i == 4) platform::SystemControls::SleepSystem();
-                        else if (i == 7) platform::SystemControls::LockScreen();
+                    }
+                    if (armed_danger_btn_.has_value()) {
+                        armed_danger_btn_.reset();
+                        RenderFlyout();
                         return 0;
                     }
                 } else if (flyout_mode_ == FlyoutMode::QuickHub) {

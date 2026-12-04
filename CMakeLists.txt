@@ -41,6 +41,7 @@ target_link_libraries(peek_platform
     PRIVATE
         user32
         gdi32
+        imm32
         shell32
         ole32
         shlwapi
