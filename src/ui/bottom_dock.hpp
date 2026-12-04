@@ -36,6 +36,7 @@ struct BottomDockCallbacks {
     std::function<void()> on_toggle_desktop_mode;
     std::function<void(const DockItemContextInfo&, core::PxPoint)> on_request_item_menu;
     std::function<void(const platform::BackgroundTrayApp&, core::PxPoint)> on_request_bg_app_menu;
+    std::function<bool(HWND)> is_window_in_active_space;
 };
 
 class BottomDockBar {

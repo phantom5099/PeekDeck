@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <format>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace peek::core {
@@ -56,7 +57,7 @@ int ScoreMatch(std::string_view haystack_lower, std::string_view needle_lower) n
 
 DipSize BaseRibbonCardSize(DipSize viewport_dip, bool filter_bar_visible) noexcept {
     const float w = std::clamp(viewport_dip.width * 0.43f, 400.0f, 760.0f);
-    const float reserved_v = filter_bar_visible ? 240.0f : 195.0f;
+    const float reserved_v = filter_bar_visible ? 268.0f : 220.0f;
     const float avail_h = std::max(240.0f, viewport_dip.height - reserved_v);
     const float h = std::clamp(std::min(avail_h * 0.80f, w / 1.56f), 250.0f, 490.0f);
     return {w, h};
@@ -65,9 +66,10 @@ DipSize BaseRibbonCardSize(DipSize viewport_dip, bool filter_bar_visible) noexce
 } // namespace
 
 WorkflowManager::WorkflowManager() {
-    workflows_.push_back(WorkflowGroup{1, "工作流 1", {}, 0, 0.0f});
+    workflows_.push_back(WorkflowGroup{1, "工作流 1", {}, {}, 0, 0.0f});
     active_index_ = 0;
     next_id_ = 2;
+    next_composite_id_ = 1;
 }
 
 void WorkflowManager::SetActiveIndex(std::size_t idx) noexcept {
@@ -78,9 +80,13 @@ void WorkflowManager::SetActiveIndex(std::size_t idx) noexcept {
     active_index_ = std::min(idx, workflows_.size() - 1);
 }
 
-void WorkflowManager::ReconcileWindows(const std::vector<WindowCardEntry>& live_entries) {
+std::vector<std::uint32_t> WorkflowManager::ReconcileWindows(
+    const std::vector<WindowCardEntry>& live_entries,
+    bool assign_unowned_windows) {
+    std::vector<std::uint32_t> downgraded_composites;
+
     if (workflows_.empty()) {
-        workflows_.push_back(WorkflowGroup{1, "工作流 1", {}, 0, 0.0f});
+        workflows_.push_back(WorkflowGroup{1, "工作流 1", {}, {}, 0, 0.0f});
         active_index_ = 0;
     }
     active_index_ = std::min(active_index_, workflows_.size() - 1);
@@ -91,25 +97,51 @@ void WorkflowManager::ReconcileWindows(const std::vector<WindowCardEntry>& live_
         live_ids.insert(e.native_id);
     }
 
-    // Remove closed windows and deduplicate across workflows
+    // Remove closed windows, deduplicate across workflows, and auto-downgrade affected composites!
     std::unordered_set<std::uint64_t> assigned;
     assigned.reserve(live_entries.size());
     for (auto& wf : workflows_) {
+        std::vector<std::uint64_t> removed_ids;
         std::vector<std::uint64_t> kept;
         kept.reserve(wf.window_ids.size());
         for (std::uint64_t id : wf.window_ids) {
             if (live_ids.contains(id) && assigned.insert(id).second) {
                 kept.push_back(id);
+            } else {
+                removed_ids.push_back(id);
             }
         }
         wf.window_ids = std::move(kept);
+
+        if (!wf.composites.empty()) {
+            std::unordered_set<std::uint64_t> wf_set(wf.window_ids.begin(), wf.window_ids.end());
+            for (auto it = wf.composites.begin(); it != wf.composites.end();) {
+                std::vector<std::uint64_t> dead_panes = removed_ids;
+                for (const auto& p : it->panes) {
+                    if (!wf_set.contains(p.native_id)) {
+                        dead_panes.push_back(p.native_id);
+                    }
+                }
+                const auto outcome = CompositeLayoutEngine::RemoveAndAutoDowngrade(*it, dead_panes);
+                if (it->panes.size() < CompositeLayoutEngine::kMinCompositePanes ||
+                    outcome == CompositeDemoteOutcome::DissolvedToStandalone) {
+                    it = wf.composites.erase(it);
+                } else {
+                    if (outcome == CompositeDemoteOutcome::DowngradedKeepComposite) {
+                        downgraded_composites.push_back(it->id);
+                    }
+                    ++it;
+                }
+            }
+        }
     }
 
-    // Assign newly spawned windows to the active workflow
-    for (const auto& e : live_entries) {
-        if (!assigned.contains(e.native_id)) {
-            workflows_[active_index_].window_ids.push_back(e.native_id);
-            assigned.insert(e.native_id);
+    if (assign_unowned_windows) {
+        for (const auto& e : live_entries) {
+            if (!assigned.contains(e.native_id)) {
+                workflows_[active_index_].window_ids.push_back(e.native_id);
+                assigned.insert(e.native_id);
+            }
         }
     }
 
@@ -122,12 +154,28 @@ void WorkflowManager::ReconcileWindows(const std::vector<WindowCardEntry>& live_
             wf.scroll_pos = std::clamp(wf.scroll_pos, 0.0f, static_cast<float>(wf.window_ids.size() - 1));
         }
     }
+    return downgraded_composites;
 }
 
-std::size_t WorkflowManager::AddWorkflow() {
+std::size_t WorkflowManager::AddWorkflow(std::string custom_name_utf8) {
     const std::uint32_t id = next_id_++;
-    const std::string name = std::format("工作流 {}", id);
-    workflows_.push_back(WorkflowGroup{id, name, {}, 0, 0.0f});
+    std::string name = std::move(custom_name_utf8);
+    if (name.empty()) {
+        for (std::uint32_t num = 1; num <= 99; ++num) {
+            std::string candidate = std::format("工作流 {}", num);
+            const bool used = std::any_of(workflows_.begin(), workflows_.end(), [&](const WorkflowGroup& g) {
+                return g.name_utf8 == candidate;
+            });
+            if (!used) {
+                name = std::move(candidate);
+                break;
+            }
+        }
+        if (name.empty()) {
+            name = std::format("工作流 {}", id);
+        }
+    }
+    workflows_.push_back(WorkflowGroup{id, std::move(name), {}, {}, 0, 0.0f});
     return workflows_.size() - 1;
 }
 
@@ -143,6 +191,9 @@ bool WorkflowManager::RemoveWorkflow(std::size_t workflow_index) {
             dst.push_back(id);
         }
     }
+    for (auto& cg : workflows_[workflow_index].composites) {
+        workflows_[target].composites.push_back(std::move(cg));
+    }
 
     workflows_.erase(workflows_.begin() + static_cast<std::ptrdiff_t>(workflow_index));
     if (active_index_ >= workflows_.size()) {
@@ -153,18 +204,227 @@ bool WorkflowManager::RemoveWorkflow(std::size_t workflow_index) {
     return true;
 }
 
+void WorkflowManager::DetachWindowCompletely(
+    std::uint64_t native_id,
+    std::vector<std::uint32_t>* out_downgraded) {
+    for (auto& wf : workflows_) {
+        std::erase(wf.window_ids, native_id);
+        for (auto it = wf.composites.begin(); it != wf.composites.end();) {
+            if (it->ContainsWindow(native_id)) {
+                const auto outcome = CompositeLayoutEngine::RemoveAndAutoDowngrade(*it, {native_id});
+                if (outcome == CompositeDemoteOutcome::DissolvedToStandalone ||
+                    it->panes.size() < CompositeLayoutEngine::kMinCompositePanes) {
+                    it = wf.composites.erase(it);
+                } else {
+                    if (outcome == CompositeDemoteOutcome::DowngradedKeepComposite && out_downgraded != nullptr) {
+                        out_downgraded->push_back(it->id);
+                    }
+                    ++it;
+                }
+            } else {
+                ++it;
+            }
+        }
+    }
+}
+
 bool WorkflowManager::MoveWindowToWorkflow(std::uint64_t native_id, std::size_t target_workflow_index) {
     if (target_workflow_index >= workflows_.size()) {
         return false;
     }
-    for (auto& wf : workflows_) {
-        auto it = std::find(wf.window_ids.begin(), wf.window_ids.end(), native_id);
-        if (it != wf.window_ids.end()) {
-            wf.window_ids.erase(it);
-        }
+    if (const auto* cg = FindCompositeForWindow(native_id); cg != nullptr) {
+        return MoveCompositeToWorkflow(cg->id, target_workflow_index);
     }
+    DetachWindowCompletely(native_id);
     workflows_[target_workflow_index].window_ids.push_back(native_id);
     return true;
+}
+
+bool WorkflowManager::MoveCompositeToWorkflow(std::uint32_t composite_id, std::size_t target_workflow_index) {
+    if (target_workflow_index >= workflows_.size()) {
+        return false;
+    }
+    const auto src_wf_opt = FindWorkflowForComposite(composite_id);
+    if (!src_wf_opt.has_value() || *src_wf_opt == target_workflow_index) {
+        return false;
+    }
+
+    auto& src_wf = workflows_[*src_wf_opt];
+    auto& dst_wf = workflows_[target_workflow_index];
+
+    auto it = std::find_if(src_wf.composites.begin(), src_wf.composites.end(), [&](const CompositeGroup& c) {
+        return c.id == composite_id;
+    });
+    if (it == src_wf.composites.end()) {
+        return false;
+    }
+
+    CompositeGroup moved = std::move(*it);
+    src_wf.composites.erase(it);
+
+    for (const auto& pane : moved.panes) {
+        std::erase(src_wf.window_ids, pane.native_id);
+        if (std::find(dst_wf.window_ids.begin(), dst_wf.window_ids.end(), pane.native_id) == dst_wf.window_ids.end()) {
+            dst_wf.window_ids.push_back(pane.native_id);
+        }
+    }
+    dst_wf.composites.push_back(std::move(moved));
+    return true;
+}
+
+std::optional<std::uint32_t> WorkflowManager::MergeWindowsIntoComposite(
+    std::size_t target_workflow_index,
+    std::uint64_t anchor_window_id,
+    std::uint64_t incoming_window_id) {
+    if (target_workflow_index >= workflows_.size() ||
+        anchor_window_id == 0 || incoming_window_id == 0 ||
+        anchor_window_id == incoming_window_id) {
+        return std::nullopt;
+    }
+
+    // If incoming window belongs to another composite, cleanly detach/downgrade that old composite first
+    auto& dst_wf = workflows_[target_workflow_index];
+    if (const auto* existing_anchor_cg = FindCompositeForWindow(anchor_window_id);
+        existing_anchor_cg != nullptr && existing_anchor_cg->ContainsWindow(incoming_window_id)) {
+        return std::nullopt;
+    }
+    if (const auto* existing_anchor_cg = FindCompositeForWindow(anchor_window_id);
+        existing_anchor_cg != nullptr &&
+        existing_anchor_cg->panes.size() >= CompositeLayoutEngine::kMaxCompositePanes) {
+        return std::nullopt;
+    }
+
+    DetachWindowCompletely(incoming_window_id);
+    if (std::find(dst_wf.window_ids.begin(), dst_wf.window_ids.end(), anchor_window_id) == dst_wf.window_ids.end()) {
+        DetachWindowCompletely(anchor_window_id);
+        dst_wf.window_ids.push_back(anchor_window_id);
+    }
+    dst_wf.window_ids.push_back(incoming_window_id);
+
+    // Case 1: Anchor is already in a CompositeGroup (< 4 panes) -> upgrade 2->3 or 3->4!
+    for (auto& cg : dst_wf.composites) {
+        if (cg.ContainsWindow(anchor_window_id)) {
+            if (cg.panes.size() >= CompositeLayoutEngine::kMaxCompositePanes) {
+                return std::nullopt;
+            }
+            cg.panes.push_back(CompositePaneSlot{incoming_window_id, {}, {}, false});
+            cg.spec = CompositeLayoutEngine::DefaultSpecForCount(cg.panes.size());
+            for (auto& p : cg.panes) {
+                p.has_calibrated = false;
+            }
+            cg.focused_pane = cg.panes.size() - 1U;
+            return cg.id;
+        }
+    }
+
+    // Case 2: Both are standalone windows -> create a new 1x2 Left/Right CompositeGroup!
+    CompositeGroup fresh{};
+    fresh.id = next_composite_id_++;
+    fresh.spec = CompositeSpecKind::Split1x2;
+    fresh.panes = {
+        CompositePaneSlot{anchor_window_id, {}, {}, false},
+        CompositePaneSlot{incoming_window_id, {}, {}, false},
+    };
+    fresh.focused_pane = 1U;
+    const std::uint32_t new_id = fresh.id;
+    dst_wf.composites.push_back(std::move(fresh));
+    return new_id;
+}
+
+bool WorkflowManager::BreakComposite(std::uint32_t composite_id) {
+    for (auto& wf : workflows_) {
+        const auto erased = std::erase_if(wf.composites, [&](const CompositeGroup& cg) {
+            return cg.id == composite_id;
+        });
+        if (erased > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WorkflowManager::ToggleTwoPaneOrientation(std::uint32_t composite_id) {
+    auto* cg = FindCompositeByIdMut(composite_id);
+    if (cg == nullptr) {
+        return false;
+    }
+    if (cg->panes.size() == 2U) {
+        cg->spec = (cg->spec == CompositeSpecKind::Split1x2)
+            ? CompositeSpecKind::Split2x1
+            : CompositeSpecKind::Split1x2;
+    }
+    for (auto& p : cg->panes) {
+        p.has_calibrated = false;
+    }
+    return true;
+}
+
+CompositeDemoteOutcome WorkflowManager::HandleWindowSpecViolation(
+    std::uint64_t violating_window_id,
+    std::uint32_t* out_affected_composite_id) {
+    for (auto& wf : workflows_) {
+        for (auto it = wf.composites.begin(); it != wf.composites.end(); ++it) {
+            if (!it->ContainsWindow(violating_window_id)) {
+                continue;
+            }
+            const std::uint32_t cid = it->id;
+            if (out_affected_composite_id != nullptr) {
+                *out_affected_composite_id = cid;
+            }
+            const auto outcome = CompositeLayoutEngine::RemoveAndAutoDowngrade(*it, {violating_window_id});
+            if (outcome == CompositeDemoteOutcome::DissolvedToStandalone ||
+                it->panes.size() < CompositeLayoutEngine::kMinCompositePanes) {
+                wf.composites.erase(it);
+                return CompositeDemoteOutcome::DissolvedToStandalone;
+            }
+            return outcome;
+        }
+    }
+    return CompositeDemoteOutcome::Unchanged;
+}
+
+const CompositeGroup* WorkflowManager::FindCompositeForWindow(std::uint64_t native_id) const noexcept {
+    for (const auto& wf : workflows_) {
+        for (const auto& cg : wf.composites) {
+            if (cg.ContainsWindow(native_id)) {
+                return &cg;
+            }
+        }
+    }
+    return nullptr;
+}
+
+CompositeGroup* WorkflowManager::FindCompositeForWindowMut(std::uint64_t native_id) noexcept {
+    for (auto& wf : workflows_) {
+        for (auto& cg : wf.composites) {
+            if (cg.ContainsWindow(native_id)) {
+                return &cg;
+            }
+        }
+    }
+    return nullptr;
+}
+
+const CompositeGroup* WorkflowManager::FindCompositeById(std::uint32_t composite_id) const noexcept {
+    for (const auto& wf : workflows_) {
+        for (const auto& cg : wf.composites) {
+            if (cg.id == composite_id) {
+                return &cg;
+            }
+        }
+    }
+    return nullptr;
+}
+
+CompositeGroup* WorkflowManager::FindCompositeByIdMut(std::uint32_t composite_id) noexcept {
+    for (auto& wf : workflows_) {
+        for (auto& cg : wf.composites) {
+            if (cg.id == composite_id) {
+                return &cg;
+            }
+        }
+    }
+    return nullptr;
 }
 
 std::optional<std::size_t> WorkflowManager::FindWorkflowForWindow(std::uint64_t native_id) const noexcept {
@@ -172,6 +432,17 @@ std::optional<std::size_t> WorkflowManager::FindWorkflowForWindow(std::uint64_t 
         const auto& ids = workflows_[i].window_ids;
         if (std::find(ids.begin(), ids.end(), native_id) != ids.end()) {
             return i;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::size_t> WorkflowManager::FindWorkflowForComposite(std::uint32_t composite_id) const noexcept {
+    for (std::size_t i = 0; i < workflows_.size(); ++i) {
+        for (const auto& cg : workflows_[i].composites) {
+            if (cg.id == composite_id) {
+                return i;
+            }
         }
     }
     return std::nullopt;
@@ -230,6 +501,112 @@ std::vector<std::size_t> WorkflowManager::FilterWorkflowEntries(
     return out;
 }
 
+std::vector<WorkflowDisplaySlot> WorkflowManager::BuildDisplaySlots(
+    std::size_t workflow_index,
+    const std::vector<WindowCardEntry>& entries,
+    std::string_view query_utf8) const {
+    if (workflow_index >= workflows_.size()) {
+        return {};
+    }
+
+    while (!query_utf8.empty() && query_utf8.front() == ' ') query_utf8.remove_prefix(1);
+    while (!query_utf8.empty() && query_utf8.back() == ' ') query_utf8.remove_suffix(1);
+    const std::string needle = ToLowerAscii(query_utf8);
+
+    const auto& wf = workflows_[workflow_index];
+    std::unordered_set<std::uint64_t> wf_set(wf.window_ids.begin(), wf.window_ids.end());
+
+    std::unordered_map<std::uint64_t, std::size_t> id_to_entry;
+    id_to_entry.reserve(entries.size());
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (wf_set.contains(entries[i].native_id)) {
+            id_to_entry.emplace(entries[i].native_id, i);
+        }
+    }
+
+    struct ScoredSlot {
+        WorkflowDisplaySlot slot;
+        int score{100};
+    };
+    std::vector<ScoredSlot> candidates;
+    std::unordered_set<std::uint32_t> emitted_composites;
+
+    // Walk live Z-order (`entries`), emitting a CompositeGroup card at the position of its most-recent pane
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const std::uint64_t wid = entries[i].native_id;
+        if (!wf_set.contains(wid)) {
+            continue;
+        }
+
+        const CompositeGroup* cg = nullptr;
+        for (const auto& c : wf.composites) {
+            if (c.ContainsWindow(wid)) {
+                cg = &c;
+                break;
+            }
+        }
+
+        if (cg != nullptr) {
+            if (!emitted_composites.insert(cg->id).second) {
+                continue;
+            }
+            WorkflowDisplaySlot ds{};
+            ds.composite_id = cg->id;
+            ds.composite_spec = cg->spec;
+            int best_score = needle.empty() ? 100 : 0;
+            for (const auto& pane : cg->panes) {
+                if (auto it = id_to_entry.find(pane.native_id); it != id_to_entry.end()) {
+                    ds.entry_indices.push_back(it->second);
+                    if (!needle.empty()) {
+                        const auto& ent = entries[it->second];
+                        best_score = std::max(
+                            best_score,
+                            std::max(
+                                ScoreMatch(ToLowerAscii(ent.title_utf8), needle),
+                                ScoreMatch(ToLowerAscii(ent.process_name_utf8), needle)));
+                    }
+                }
+            }
+            if (ds.entry_indices.size() >= 2U) {
+                if (best_score > 0) {
+                    candidates.push_back({std::move(ds), best_score});
+                }
+            } else if (ds.entry_indices.size() == 1U) {
+                WorkflowDisplaySlot fallback{};
+                fallback.entry_indices = ds.entry_indices;
+                if (best_score > 0) {
+                    candidates.push_back({std::move(fallback), best_score});
+                }
+            }
+        } else {
+            int score = 100;
+            if (!needle.empty()) {
+                score = std::max(
+                    ScoreMatch(ToLowerAscii(entries[i].title_utf8), needle),
+                    ScoreMatch(ToLowerAscii(entries[i].process_name_utf8), needle));
+            }
+            if (score > 0) {
+                WorkflowDisplaySlot ds{};
+                ds.entry_indices = {i};
+                candidates.push_back({std::move(ds), score});
+            }
+        }
+    }
+
+    if (!needle.empty()) {
+        std::stable_sort(candidates.begin(), candidates.end(), [](const ScoredSlot& a, const ScoredSlot& b) {
+            return a.score > b.score;
+        });
+    }
+
+    std::vector<WorkflowDisplaySlot> out;
+    out.reserve(candidates.size());
+    for (auto& c : candidates) {
+        out.push_back(std::move(c.slot));
+    }
+    return out;
+}
+
 std::vector<std::size_t> RibbonLayoutEngine::FilterEntries(
     const std::vector<WindowCardEntry>& entries,
     std::string_view query_utf8) {
@@ -273,7 +650,7 @@ std::vector<std::size_t> RibbonLayoutEngine::FilterEntries(
     return result;
 }
 
-void RibbonLayoutEngine::PopulateCardSubRects(RibbonCardGeometry& card) noexcept {
+void RibbonLayoutEngine::PopulateCardSubRects(RibbonCardGeometry& card) {
     const DipRect r = card.card_rect;
     card.header_rect = {r.x, r.y, r.width, kCardHeaderHeightDip};
     card.preview_rect = {
@@ -286,7 +663,7 @@ void RibbonLayoutEngine::PopulateCardSubRects(RibbonCardGeometry& card) noexcept
     const float btn_y = r.y + (kCardHeaderHeightDip - kActionBtnSizeDip) * 0.5f;
     const float right_edge = r.Right() - kCardInnerPadDip;
     for (std::size_t i = 0; i < 5; ++i) {
-        // Indices 0..4: SnapLeft, SnapRight, Maximize, Pin, Close (left-to-right)
+        // Indices 0..4: SnapLeft, SnapRight, Maximize, Pin/CycleSpec, Close/BreakComposite (left-to-right)
         const std::size_t from_right = 4 - i;
         const float bx =
             right_edge - kActionBtnSizeDip -
@@ -307,6 +684,13 @@ void RibbonLayoutEngine::PopulateCardSubRects(RibbonCardGeometry& card) noexcept
         kActionBtnSizeDip,
         kActionBtnSizeDip,
     };
+
+    if (card.IsComposite()) {
+        card.sub_preview_rects =
+            CompositeLayoutEngine::ComputeCardSubPreviewRects(card.composite_spec, card.preview_rect, 5.0f);
+    } else {
+        card.sub_preview_rects.clear();
+    }
 }
 
 float RibbonLayoutEngine::RibbonStepWidthDip(DipSize viewport_dip) noexcept {
@@ -326,7 +710,7 @@ DipRect RibbonLayoutEngine::ComputeEmptyWorkflowCardRect(
     const DipSize base = BaseRibbonCardSize(viewport_dip, filter_bar_visible);
     const float row_focus = std::clamp(1.0f - std::fabs(vertical_row_delta), 0.0f, 1.0f);
     const float row_scale = 0.78f + 0.22f * row_focus;
-    const float top_offset = filter_bar_visible ? 128.0f : 86.0f;
+    const float top_offset = filter_bar_visible ? 162.0f : 118.0f;
     const float bottom_margin = 56.0f;
     const float band_h = std::max(base.height, viewport_dip.height - top_offset - bottom_margin);
     const float row_step_y = RibbonRowStepHeightDip(viewport_dip, filter_bar_visible);
@@ -346,8 +730,31 @@ std::vector<RibbonCardGeometry> RibbonLayoutEngine::ComputeRibbonLayout(
     bool filter_bar_visible,
     float vertical_row_delta,
     std::size_t workflow_index) noexcept {
+    std::vector<WorkflowDisplaySlot> slots;
+    slots.reserve(filtered_indices.size());
+    for (std::size_t idx : filtered_indices) {
+        slots.push_back(WorkflowDisplaySlot{0, CompositeSpecKind::Split1x2, {idx}});
+    }
+    return ComputeRibbonSlotLayout(
+        viewport_dip,
+        entries,
+        slots,
+        scroll_index,
+        filter_bar_visible,
+        vertical_row_delta,
+        workflow_index);
+}
+
+std::vector<RibbonCardGeometry> RibbonLayoutEngine::ComputeRibbonSlotLayout(
+    DipSize viewport_dip,
+    const std::vector<WindowCardEntry>& entries,
+    const std::vector<WorkflowDisplaySlot>& display_slots,
+    float scroll_index,
+    bool filter_bar_visible,
+    float vertical_row_delta,
+    std::size_t workflow_index) {
     std::vector<RibbonCardGeometry> out;
-    if (filtered_indices.empty() || viewport_dip.width <= 1.0f || viewport_dip.height <= 1.0f) {
+    if (display_slots.empty() || viewport_dip.width <= 1.0f || viewport_dip.height <= 1.0f) {
         return out;
     }
 
@@ -363,16 +770,18 @@ std::vector<RibbonCardGeometry> RibbonLayoutEngine::ComputeRibbonLayout(
 
     const float step_x = (base.width + kRibbonGapDip) * (0.86f + 0.14f * row_focus);
     const float center_x = viewport_dip.width * 0.5f;
-    const float top_offset = filter_bar_visible ? 128.0f : 86.0f;
+    const float top_offset = filter_bar_visible ? 162.0f : 118.0f;
     const float bottom_margin = 56.0f;
     const float band_h = std::max(base.height, viewport_dip.height - top_offset - bottom_margin);
     const float row_step_y = RibbonRowStepHeightDip(viewport_dip, filter_bar_visible);
     const float center_y = top_offset + band_h * 0.5f + vertical_row_delta * row_step_y;
 
-    out.reserve(filtered_indices.size());
-    for (std::size_t slot = 0; slot < filtered_indices.size(); ++slot) {
-        const std::size_t idx = filtered_indices[slot];
-        if (idx >= entries.size()) continue;
+    out.reserve(display_slots.size());
+    for (std::size_t slot = 0; slot < display_slots.size(); ++slot) {
+        const auto& ds = display_slots[slot];
+        if (ds.entry_indices.empty() || ds.entry_indices.front() >= entries.size()) {
+            continue;
+        }
 
         const float delta = static_cast<float>(slot) - scroll_index;
         const float abs_delta = std::fabs(delta);
@@ -386,8 +795,11 @@ std::vector<RibbonCardGeometry> RibbonLayoutEngine::ComputeRibbonLayout(
 
         RibbonCardGeometry g{};
         g.workflow_index = workflow_index;
-        g.entry_index = idx;
+        g.entry_index = ds.entry_indices.front();
         g.filtered_slot = slot;
+        g.composite_id = ds.composite_id;
+        g.composite_spec = ds.composite_spec;
+        g.member_entries = ds.entry_indices;
         g.card_rect = {cx - cw * 0.5f, cy - ch * 0.5f, cw, ch};
         g.focus_weight = focus * row_focus;
         g.row_focus_weight = row_focus;
@@ -399,7 +811,7 @@ std::vector<RibbonCardGeometry> RibbonLayoutEngine::ComputeRibbonLayout(
             (g.card_rect.Bottom() > top_offset - 12.0f) &&
             (g.card_rect.Top() < viewport_dip.height + 12.0f);
         PopulateCardSubRects(g);
-        out.push_back(g);
+        out.push_back(std::move(g));
     }
 
     return out;
@@ -411,8 +823,22 @@ std::vector<RibbonCardGeometry> RibbonLayoutEngine::ComputeGridLayout(
     const std::vector<std::size_t>& filtered_indices,
     bool filter_bar_visible,
     std::size_t workflow_index) noexcept {
+    std::vector<WorkflowDisplaySlot> slots;
+    slots.reserve(filtered_indices.size());
+    for (std::size_t idx : filtered_indices) {
+        slots.push_back(WorkflowDisplaySlot{0, CompositeSpecKind::Split1x2, {idx}});
+    }
+    return ComputeGridSlotLayout(viewport_dip, entries, slots, filter_bar_visible, workflow_index);
+}
+
+std::vector<RibbonCardGeometry> RibbonLayoutEngine::ComputeGridSlotLayout(
+    DipSize viewport_dip,
+    const std::vector<WindowCardEntry>& entries,
+    const std::vector<WorkflowDisplaySlot>& display_slots,
+    bool filter_bar_visible,
+    std::size_t workflow_index) {
     std::vector<RibbonCardGeometry> out;
-    const std::size_t n = filtered_indices.size();
+    const std::size_t n = display_slots.size();
     if (n == 0 || viewport_dip.width <= 1.0f || viewport_dip.height <= 1.0f) {
         return out;
     }
@@ -425,7 +851,7 @@ std::vector<RibbonCardGeometry> RibbonLayoutEngine::ComputeGridLayout(
 
     const std::size_t rows = (n + cols - 1) / cols;
     const float margin_x = std::clamp(viewport_dip.width * 0.06f, 36.0f, 96.0f);
-    const float top_y = filter_bar_visible ? 132.0f : 90.0f;
+    const float top_y = filter_bar_visible ? 166.0f : 122.0f;
     const float bottom_margin = 58.0f;
     constexpr float kGap = 20.0f;
 
@@ -443,8 +869,8 @@ std::vector<RibbonCardGeometry> RibbonLayoutEngine::ComputeGridLayout(
 
     out.reserve(n);
     for (std::size_t slot = 0; slot < n; ++slot) {
-        const std::size_t idx = filtered_indices[slot];
-        if (idx >= entries.size()) continue;
+        const auto& ds = display_slots[slot];
+        if (ds.entry_indices.empty() || ds.entry_indices.front() >= entries.size()) continue;
 
         const std::size_t r = slot / cols;
         const std::size_t c = slot % cols;
@@ -456,8 +882,11 @@ std::vector<RibbonCardGeometry> RibbonLayoutEngine::ComputeGridLayout(
 
         RibbonCardGeometry g{};
         g.workflow_index = workflow_index;
-        g.entry_index = idx;
+        g.entry_index = ds.entry_indices.front();
         g.filtered_slot = slot;
+        g.composite_id = ds.composite_id;
+        g.composite_spec = ds.composite_spec;
+        g.member_entries = ds.entry_indices;
         g.card_rect = {
             start_x + static_cast<float>(c) * (cw + kGap),
             start_y + static_cast<float>(r) * (ch + kGap),
@@ -469,7 +898,7 @@ std::vector<RibbonCardGeometry> RibbonLayoutEngine::ComputeGridLayout(
         g.opacity = 1.0f;
         g.visible = true;
         PopulateCardSubRects(g);
-        out.push_back(g);
+        out.push_back(std::move(g));
     }
     return out;
 }
@@ -567,6 +996,15 @@ CardQuickAction RibbonLayoutEngine::HitTestQuickAction(
         if (card.action_rects[6].Contains(pt)) {
             return CardQuickAction::MoveDownWorkflow;
         }
+    }
+    if (card.IsComposite()) {
+        if (card.action_rects[3].Contains(pt)) {
+            return CardQuickAction::CycleCompositeSpec;
+        }
+        if (card.action_rects[4].Contains(pt)) {
+            return CardQuickAction::BreakComposite;
+        }
+        return CardQuickAction::None;
     }
     static constexpr std::array<CardQuickAction, 5> kActions = {
         CardQuickAction::SnapLeft,

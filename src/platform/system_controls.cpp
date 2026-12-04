@@ -4,6 +4,7 @@
 #include "platform/encoding.hpp"
 #include "platform/win32_raii.hpp"
 
+#include <audiopolicy.h>
 #include <dwmapi.h>
 #include <endpointvolume.h>
 #include <highlevelmonitorconfigurationapi.h>
@@ -33,7 +34,9 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace peek::platform {
 
@@ -45,7 +48,7 @@ std::atomic<bool> g_taskbar_alpha_cloaked{false};
 std::atomic<LONG_PTR> g_saved_tray_exstyle{0};
 std::atomic<int> g_overflow_closed_grace_ticks{0};
 std::atomic<bool> g_saved_abm_state_valid{false};
-std::atomic<UINT> g_saved_abm_state{0};
+std::atomic<bool> g_saved_orig_autohide{false};
 std::atomic<bool> g_saved_work_area_valid{false};
 RECT g_saved_work_area{};
 
@@ -61,50 +64,112 @@ std::filesystem::path GetTaskbarBackupPath() {
     return L"taskbar_autohide.bak";
 }
 
-void ApplyTaskbarAutoHideState(bool enable) noexcept {
+std::filesystem::path GetTaskbarWorkAreaBackupPath() {
+    PWSTR raw = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw)) && raw != nullptr) {
+        UniqueCoTaskMem<wchar_t> guard(raw);
+        std::filesystem::path dir = std::filesystem::path(raw) / L"PeekDeck";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        return dir / L"taskbar_workarea.bak";
+    }
+    return L"taskbar_workarea.bak";
+}
+
+bool QueryCurrentTaskbarAutoHide(HWND tray) noexcept {
     APPBARDATA abd{};
     abd.cbSize = sizeof(APPBARDATA);
+    abd.hWnd = tray;
     const UINT cur = static_cast<UINT>(SHAppBarMessage(ABM_GETSTATE, &abd));
-    const std::filesystem::path bak = GetTaskbarBackupPath();
-
-    if (enable) {
-        if (!g_saved_abm_state_valid.load(std::memory_order_relaxed)) {
-            UINT true_orig = cur;
-            std::error_code ec;
-            if (std::filesystem::exists(bak, ec)) {
-                // Recover true pre-PeekDeck state across hard kills / power loss!
-                std::ifstream in(bak, std::ios::in);
-                UINT persisted = 0;
-                if (in >> persisted) {
-                    true_orig = persisted;
-                }
-            } else {
-                std::ofstream out(bak, std::ios::out | std::ios::trunc);
-                if (out) {
-                    out << cur;
-                }
-            }
-            g_saved_abm_state.store(true_orig, std::memory_order_relaxed);
-            g_saved_abm_state_valid.store(true, std::memory_order_relaxed);
+    if ((cur & static_cast<UINT>(ABS_AUTOHIDE)) != 0U) {
+        return true;
+    }
+    HKEY hkey = nullptr;
+    if (RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StuckRects3",
+            0,
+            KEY_READ,
+            &hkey) == ERROR_SUCCESS &&
+        hkey != nullptr) {
+        BYTE data[128]{};
+        DWORD dtype = 0;
+        DWORD dsize = sizeof(data);
+        const LONG rc = RegQueryValueExW(hkey, L"Settings", nullptr, &dtype, data, &dsize);
+        RegCloseKey(hkey);
+        if (rc == ERROR_SUCCESS && dtype == REG_BINARY && dsize > 8) {
+            return (data[8] & 0x01U) != 0U;
         }
     }
+    return false;
+}
 
-    const UINT next = enable
-        ? (cur | static_cast<UINT>(ABS_AUTOHIDE))
-        : (g_saved_abm_state_valid.load(std::memory_order_relaxed)
-               ? g_saved_abm_state.load(std::memory_order_relaxed)
-               : (cur & ~static_cast<UINT>(ABS_AUTOHIDE)));
+void ApplyTaskbarAutoHideStateRaw(HWND tray, bool enable_autohide) noexcept {
+    APPBARDATA abd{};
+    abd.cbSize = sizeof(APPBARDATA);
+    abd.hWnd = tray != nullptr ? tray : FindWindowW(L"Shell_TrayWnd", nullptr);
+    // CRITICAL ON WINDOWS 11: Docked non-auto-hide state is ABS_ALWAYSONTOP (0x02), NOT 0x00!
+    // Passing 0x00 fails to clear auto-hide in Windows 11 Explorer / StuckRects3.
+    abd.lParam = static_cast<LPARAM>(
+        enable_autohide
+            ? (ABS_AUTOHIDE | ABS_ALWAYSONTOP)
+            : ABS_ALWAYSONTOP);
+    (void)SHAppBarMessage(ABM_SETSTATE, &abd);
+}
 
-    if (next != cur) {
-        abd.lParam = static_cast<LPARAM>(next);
-        (void)SHAppBarMessage(ABM_SETSTATE, &abd);
+void SyncStuckRects3AutoHideBit(bool enable_autohide) noexcept {
+    HKEY hkey = nullptr;
+    if (RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StuckRects3",
+            0,
+            KEY_READ | KEY_WRITE,
+            &hkey) != ERROR_SUCCESS ||
+        hkey == nullptr) {
+        return;
     }
-
-    if (!enable) {
-        std::error_code ec;
-        std::filesystem::remove(bak, ec);
-        g_saved_abm_state_valid.store(false, std::memory_order_relaxed);
+    BYTE data[256]{};
+    DWORD dtype = 0;
+    DWORD dsize = sizeof(data);
+    if (RegQueryValueExW(hkey, L"Settings", nullptr, &dtype, data, &dsize) == ERROR_SUCCESS &&
+        dtype == REG_BINARY && dsize >= 16 && data[0] >= 0x28U) {
+        const BYTE target = enable_autohide
+            ? static_cast<BYTE>((data[8] | 0x01U) | 0x02U)
+            : static_cast<BYTE>((data[8] & ~0x01U) | 0x02U);
+        if (data[8] != target) {
+            data[8] = target;
+            (void)RegSetValueExW(hkey, L"Settings", 0, REG_BINARY, data, dsize);
+        }
     }
+    RegCloseKey(hkey);
+}
+
+void ShowOrHideAllSecondaryTaskbars(int cmd_show) noexcept {
+    HWND sec = nullptr;
+    while ((sec = FindWindowExW(nullptr, sec, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) {
+        ShowWindow(sec, cmd_show);
+    }
+}
+
+RECT ComputeDefaultDockedWorkArea(HWND tray, const RECT& full_mon_rc) noexcept {
+    RECT work = full_mon_rc;
+    int tb_h = 0;
+    if (tray != nullptr && IsWindow(tray)) {
+        RECT tr{};
+        if (GetWindowRect(tray, &tr)) {
+            const int h = tr.bottom - tr.top;
+            const int w = tr.right - tr.left;
+            if (w >= (full_mon_rc.right - full_mon_rc.left) / 2 && h >= 24 && h <= 160) {
+                tb_h = h;
+            }
+        }
+    }
+    if (tb_h <= 0) {
+        const UINT dpi = (tray != nullptr && IsWindow(tray)) ? GetDpiForWindow(tray) : 96U;
+        tb_h = std::max(40, MulDiv(48, static_cast<int>(dpi > 0 ? dpi : 96U), 96));
+    }
+    work.bottom = std::max(work.top + 200L, work.bottom - static_cast<LONG>(tb_h));
+    return work;
 }
 
 void CloakTaskbarInvisible(HWND tray) noexcept {
@@ -587,12 +652,12 @@ void SystemControls::MediaPlayPause() noexcept { SendMediaKey(VK_MEDIA_PLAY_PAUS
 void SystemControls::MediaNextTrack() noexcept { SendMediaKey(VK_MEDIA_NEXT_TRACK); }
 void SystemControls::MediaPrevTrack() noexcept { SendMediaKey(VK_MEDIA_PREV_TRACK); }
 
-void ExpandAlreadyMaximizedWindowsToFullScreen(const RECT& full_rc) noexcept {
+void FitMaximizedWindowsToWorkArea(const RECT& target_work_rc) noexcept {
     struct Ctx {
-        RECT full_rc;
+        RECT target_rc;
         DWORD self_pid;
         HMONITOR primary_mon;
-    } ctx{full_rc, GetCurrentProcessId(), MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY)};
+    } ctx{target_work_rc, GetCurrentProcessId(), MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY)};
 
     EnumWindows(
         [](HWND hwnd, LPARAM lp) -> BOOL {
@@ -616,16 +681,15 @@ void ExpandAlreadyMaximizedWindowsToFullScreen(const RECT& full_rc) noexcept {
             if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &vis_rc, sizeof(vis_rc)))) {
                 vis_rc = win_rc;
             }
-            // If this maximized window stopped short at the old native taskbar boundary, stretch it cleanly!
-            const int gap_bottom = c->full_rc.bottom - vis_rc.bottom;
-            if (gap_bottom >= 16 && gap_bottom <= 160) {
+            const int delta_bottom = c->target_rc.bottom - vis_rc.bottom;
+            if (std::abs(delta_bottom) >= 12 && std::abs(delta_bottom) <= 160) {
                 SetWindowPos(
                     hwnd,
                     nullptr,
                     win_rc.left,
                     win_rc.top,
                     win_rc.right - win_rc.left,
-                    (win_rc.bottom - win_rc.top) + gap_bottom,
+                    std::max<int>(120, (win_rc.bottom - win_rc.top) + delta_bottom),
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
             }
             return TRUE;
@@ -635,34 +699,60 @@ void ExpandAlreadyMaximizedWindowsToFullScreen(const RECT& full_rc) noexcept {
 
 void SystemControls::SetNativeTaskbarHidden(bool hidden) noexcept {
     HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
-    HWND sec_tray = FindWindowW(L"Shell_SecondaryTrayWnd", nullptr);
 
     if (hidden) {
         const core::PxRect mon = DesktopHost::GetPrimaryMonitorRectPx();
         RECT full_rc{mon.x, mon.y, mon.x + mon.width, mon.y + mon.height};
 
-        if (!g_saved_work_area_valid.load(std::memory_order_relaxed)) {
-            RECT orig{};
-            if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &orig, 0) && orig.bottom < full_rc.bottom) {
-                g_saved_work_area = orig;
-                g_saved_work_area_valid.store(true, std::memory_order_relaxed);
+        if (!g_saved_abm_state_valid.load(std::memory_order_relaxed)) {
+            bool orig_autohide = QueryCurrentTaskbarAutoHide(tray);
+            RECT orig_wa{};
+            if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &orig_wa, 0) && orig_wa.bottom < full_rc.bottom - 8) {
+                g_saved_work_area = orig_wa;
+            } else {
+                g_saved_work_area = ComputeDefaultDockedWorkArea(tray, full_rc);
             }
+
+            const std::filesystem::path bak = GetTaskbarBackupPath();
+            std::error_code ec;
+            if (std::filesystem::exists(bak, ec)) {
+                std::ifstream in(bak, std::ios::in);
+                UINT persisted_flag = 0;
+                if (in >> persisted_flag) {
+                    orig_autohide = (persisted_flag & static_cast<UINT>(ABS_AUTOHIDE)) != 0U;
+                    RECT persisted_rc{};
+                    if ((in >> persisted_rc.left >> persisted_rc.top >> persisted_rc.right >> persisted_rc.bottom) &&
+                        persisted_rc.right > persisted_rc.left && persisted_rc.bottom > persisted_rc.top) {
+                        g_saved_work_area = persisted_rc;
+                    }
+                }
+            } else {
+                std::ofstream out(bak, std::ios::out | std::ios::trunc);
+                if (out) {
+                    out << (orig_autohide ? 1U : 0U) << ' '
+                        << g_saved_work_area.left << ' ' << g_saved_work_area.top << ' '
+                        << g_saved_work_area.right << ' ' << g_saved_work_area.bottom << '\n';
+                }
+            }
+
+            g_saved_orig_autohide.store(orig_autohide, std::memory_order_relaxed);
+            g_saved_work_area_valid.store(true, std::memory_order_relaxed);
+            g_saved_abm_state_valid.store(true, std::memory_order_relaxed);
         }
 
-        // Step 1: Turn ON Windows 11's NATIVE AppBar auto-hide (ABS_AUTOHIDE) FIRST!
-        // This causes explorer.exe ITSELF to release the 48 DIP taskbar reservation across ALL
-        // monitors AND automatically stretches every existing & future maximized window (Chrome,
-        // Electron, VS Code, Explorer) all the way to the bottom edge with ZERO blank strip!
-        ApplyTaskbarAutoHideState(true);
-        Sleep(80);
+        // Step 1: Enable native AppBar auto-hide (ABS_AUTOHIDE | ABS_ALWAYSONTOP) while PeekDeck runs!
+        // This ensures Windows 11 Explorer treats Shell_TrayWnd as a floating overlay so native XAML
+        // flyouts (TopLevelWindowForOverflowXamlIsland, Quick Settings, IME) NEVER shrink SPI_SETWORKAREA
+        // or cause a 48px wallpaper strip under maximized windows!
+        ApplyTaskbarAutoHideStateRaw(tray, true);
+        Sleep(65);
 
-        // Step 2: Hide Shell_TrayWnd so touching the bottom edge NEVER pops up the native taskbar,
-        // and expand SPI_SETWORKAREA to reclaim even the 1-2px auto-hide border.
+        // Step 2: Hide Shell_TrayWnd & secondary taskbars so touching the screen edge never pops them up.
         if (tray != nullptr) ShowWindow(tray, SW_HIDE);
-        if (sec_tray != nullptr) ShowWindow(sec_tray, SW_HIDE);
+        ShowOrHideAllSecondaryTaskbars(SW_HIDE);
 
         (void)SystemParametersInfoW(SPI_SETWORKAREA, 0, &full_rc, 0);
-        ExpandAlreadyMaximizedWindowsToFullScreen(full_rc);
+        FitMaximizedWindowsToWorkArea(full_rc);
         g_taskbar_hidden_by_peek.store(true, std::memory_order_relaxed);
     } else {
         RestoreNativeTaskbarFailSafe();
@@ -888,22 +978,21 @@ void SystemControls::MaintainHiddenTaskbarWorkArea() noexcept {
     if (g_taskbar_woken_for_overflow.load(std::memory_order_relaxed) || IsNativeTrayOverflowOpen()) {
         return;
     }
-    if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr); tray != nullptr && IsWindowVisible(tray)) {
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (tray != nullptr && IsWindowVisible(tray)) {
         ShowWindow(tray, SW_HIDE);
     }
-    if (HWND sec = FindWindowW(L"Shell_SecondaryTrayWnd", nullptr); sec != nullptr && IsWindowVisible(sec)) {
-        ShowWindow(sec, SW_HIDE);
-    }
+    ShowOrHideAllSecondaryTaskbars(SW_HIDE);
 
     const core::PxRect mon = DesktopHost::GetPrimaryMonitorRectPx();
     RECT full_rc{mon.x, mon.y, mon.x + mon.width, mon.y + mon.height};
     RECT cur_rc{};
     if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &cur_rc, 0) && cur_rc.bottom < full_rc.bottom) {
         if (cur_rc.bottom < full_rc.bottom - 8) {
-            ApplyTaskbarAutoHideState(true);
+            ApplyTaskbarAutoHideStateRaw(tray, true);
         }
         (void)SystemParametersInfoW(SPI_SETWORKAREA, 0, &full_rc, 0);
-        ExpandAlreadyMaximizedWindowsToFullScreen(full_rc);
+        FitMaximizedWindowsToWorkArea(full_rc);
     }
 }
 
@@ -1185,41 +1274,117 @@ bool SystemControls::IsNativeTaskbarHidden() noexcept {
     return g_taskbar_hidden_by_peek.load(std::memory_order_relaxed);
 }
 
+void RestoreTaskbarImpl(HWND tray, bool orig_autohide, const RECT* saved_work_rc) noexcept {
+    // 1. Uncloak and SHOW Shell_TrayWnd + secondary taskbars FIRST!
+    // Windows 11 Explorer ignores ABM_SETSTATE(ABS_ALWAYSONTOP) docking if Shell_TrayWnd is still SW_HIDE!
+    if (tray != nullptr && IsWindow(tray)) {
+        HealAndUncloakTaskbar(tray);
+        ShowWindow(tray, SW_SHOW);
+        SetWindowPos(
+            tray,
+            HWND_TOPMOST,
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    ShowOrHideAllSecondaryTaskbars(SW_SHOW);
+
+    // 2. Restore live AppBar state (0x02 = ABS_ALWAYSONTOP when non-auto-hide) + StuckRects3 registry!
+    ApplyTaskbarAutoHideStateRaw(tray, orig_autohide);
+    SyncStuckRects3AutoHideBit(orig_autohide);
+    DWORD_PTR sr_res = 0;
+    (void)SendMessageTimeoutW(
+        HWND_BROADCAST,
+        WM_SETTINGCHANGE,
+        0,
+        reinterpret_cast<LPARAM>(L"TraySettings"),
+        SMTO_ABORTIFHUNG,
+        120,
+        &sr_res);
+
+    if (tray != nullptr && IsWindow(tray)) {
+        Sleep(35);
+        ShowWindow(tray, SW_SHOW);
+        RedrawWindow(tray, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+    }
+
+    // 3. If user's original setting was non-auto-hide, restore docked SPI_SETWORKAREA & maximized windows!
+    if (!orig_autohide) {
+        const core::PxRect mon = DesktopHost::GetPrimaryMonitorRectPx();
+        const RECT full_rc{mon.x, mon.y, mon.x + mon.width, mon.y + mon.height};
+        RECT restore_rc = (saved_work_rc != nullptr &&
+                           saved_work_rc->right > saved_work_rc->left &&
+                           saved_work_rc->bottom > saved_work_rc->top)
+            ? *saved_work_rc
+            : ComputeDefaultDockedWorkArea(tray, full_rc);
+        if (restore_rc.bottom < full_rc.bottom) {
+            (void)SystemParametersInfoW(SPI_SETWORKAREA, 0, &restore_rc, 0);
+            (void)SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+            FitMaximizedWindowsToWorkArea(restore_rc);
+        }
+    }
+}
+
 void SystemControls::RestoreNativeTaskbarFailSafe() noexcept {
     g_taskbar_woken_for_overflow.store(false, std::memory_order_relaxed);
     const bool was_hidden = g_taskbar_hidden_by_peek.exchange(false, std::memory_order_relaxed);
-
-    // Always restore AppBar fixed state first if we saved one (or if backup exists)
-    if (was_hidden || g_saved_abm_state_valid.load(std::memory_order_relaxed)) {
-        ApplyTaskbarAutoHideState(false);
+    const bool had_saved = g_saved_abm_state_valid.exchange(false, std::memory_order_relaxed);
+    if (!was_hidden && !had_saved) {
+        return;
     }
 
-    if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr); tray != nullptr) {
-        HealAndUncloakTaskbar(tray);
-        if (was_hidden) {
-            ShowWindow(tray, SW_SHOW);
-            SetWindowPos(
-                tray,
-                HWND_TOPMOST,
-                0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            RedrawWindow(tray, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
-        }
+    const bool orig_autohide = g_saved_orig_autohide.load(std::memory_order_relaxed);
+    const RECT* saved_ptr = g_saved_work_area_valid.load(std::memory_order_relaxed) ? &g_saved_work_area : nullptr;
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+
+    RestoreTaskbarImpl(tray, orig_autohide, saved_ptr);
+
+    std::error_code ec;
+    std::filesystem::remove(GetTaskbarBackupPath(), ec);
+    std::filesystem::remove(GetTaskbarWorkAreaBackupPath(), ec);
+}
+
+void SystemControls::RecoverStaleTaskbarOnStartup() noexcept {
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (tray == nullptr || !IsWindow(tray)) {
+        // Headless / sandbox desktop without Explorer's Shell_TrayWnd: do NOT touch backup files!
+        return;
     }
-    if (was_hidden) {
-        if (HWND sec = FindWindowW(L"Shell_SecondaryTrayWnd", nullptr); sec != nullptr) {
-            ShowWindow(sec, SW_SHOW);
-        }
-        if (g_saved_work_area_valid.load(std::memory_order_relaxed)) {
-            const core::PxRect mon = DesktopHost::GetPrimaryMonitorRectPx();
-            RECT cur_rc{};
-            if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &cur_rc, 0) &&
-                cur_rc.bottom >= mon.y + mon.height - 4) {
-                RECT restore_rc = g_saved_work_area;
-                (void)SystemParametersInfoW(SPI_SETWORKAREA, 0, &restore_rc, SPIF_SENDCHANGE);
+    std::error_code ec;
+    const auto ah_bak = GetTaskbarBackupPath();
+    const auto wa_bak = GetTaskbarWorkAreaBackupPath();
+    const bool has_ah = std::filesystem::exists(ah_bak, ec);
+    const bool has_wa = std::filesystem::exists(wa_bak, ec);
+    if (!has_ah && !has_wa) {
+        return;
+    }
+
+    bool orig_autohide = false;
+    RECT saved{};
+    bool has_saved_rc = false;
+
+    if (has_ah) {
+        std::ifstream in(ah_bak, std::ios::in);
+        UINT persisted_flag = 0;
+        if (in >> persisted_flag) {
+            orig_autohide = (persisted_flag & static_cast<UINT>(ABS_AUTOHIDE)) != 0U;
+            if ((in >> saved.left >> saved.top >> saved.right >> saved.bottom) &&
+                saved.right > saved.left && saved.bottom > saved.top) {
+                has_saved_rc = true;
             }
         }
     }
+    if (!has_saved_rc && has_wa) {
+        std::ifstream in(wa_bak, std::ios::in);
+        if ((in >> saved.left >> saved.top >> saved.right >> saved.bottom) &&
+            saved.right > saved.left && saved.bottom > saved.top) {
+            has_saved_rc = true;
+        }
+    }
+
+    RestoreTaskbarImpl(tray, orig_autohide, has_saved_rc ? &saved : nullptr);
+
+    std::filesystem::remove(ah_bak, ec);
+    std::filesystem::remove(wa_bak, ec);
 }
 
 void SystemControls::LockScreen() noexcept { LockWorkStation(); }
@@ -1994,6 +2159,212 @@ std::string SystemControls::GetAppDataFileUtf8(std::string_view filename) {
         return WideToUtf8((dir / Utf8ToWide(filename)).wstring());
     }
     return std::string(filename);
+}
+
+namespace {
+
+std::mutex g_muted_pids_mutex;
+std::unordered_set<DWORD> g_muted_by_peek_pids;
+
+std::unordered_set<DWORD> CollectPidsFromHwnds(const std::vector<HWND>& hwnds, DWORD ignore_pid) {
+    std::unordered_set<DWORD> out;
+    for (HWND h : hwnds) {
+        if (h == nullptr || !IsWindow(h)) continue;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        if (pid != 0 && pid != ignore_pid) {
+            out.insert(pid);
+        }
+    }
+    return out;
+}
+
+ComPtr<IAudioSessionEnumerator> QueryAudioSessionEnumerator() noexcept {
+    ComPtr<IMMDeviceEnumerator> dev_enum;
+    if (FAILED(CoCreateInstance(
+            __uuidof(MMDeviceEnumerator),
+            nullptr,
+            CLSCTX_ALL,
+            IID_PPV_ARGS(&dev_enum))) ||
+        !dev_enum) {
+        return {};
+    }
+    ComPtr<IMMDevice> device;
+    if (FAILED(dev_enum->GetDefaultAudioEndpoint(eRender, eConsole, &device)) || !device) {
+        return {};
+    }
+    ComPtr<IAudioSessionManager2> mgr2;
+    void* raw_mgr = nullptr;
+    if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, &raw_mgr)) ||
+        raw_mgr == nullptr) {
+        return {};
+    }
+    mgr2.Attach(static_cast<IAudioSessionManager2*>(raw_mgr));
+    ComPtr<IAudioSessionEnumerator> sess_enum;
+    if (FAILED(mgr2->GetSessionEnumerator(&sess_enum)) || !sess_enum) {
+        return {};
+    }
+    return sess_enum;
+}
+
+} // namespace
+
+void SystemControls::ApplySpaceAudioIsolation(
+    const std::vector<HWND>& outgoing_space_hwnds,
+    const std::vector<HWND>& incoming_space_hwnds) noexcept {
+    const DWORD self_pid = GetCurrentProcessId();
+    const auto out_pids = CollectPidsFromHwnds(outgoing_space_hwnds, self_pid);
+    const auto in_pids = CollectPidsFromHwnds(incoming_space_hwnds, self_pid);
+
+    if (out_pids.empty() && in_pids.empty()) {
+        return;
+    }
+
+    auto sess_enum = QueryAudioSessionEnumerator();
+    if (!sess_enum) {
+        return;
+    }
+
+    int count = 0;
+    if (FAILED(sess_enum->GetCount(&count)) || count <= 0) {
+        return;
+    }
+
+    std::scoped_lock lk(g_muted_pids_mutex);
+    for (int i = 0; i < count; ++i) {
+        ComPtr<IAudioSessionControl> ctrl;
+        if (FAILED(sess_enum->GetSession(i, &ctrl)) || !ctrl) {
+            continue;
+        }
+        ComPtr<IAudioSessionControl2> ctrl2;
+        if (FAILED(ctrl.As(&ctrl2)) || !ctrl2) {
+            continue;
+        }
+        DWORD pid = 0;
+        if (FAILED(ctrl2->GetProcessId(&pid)) || pid == 0 || pid == self_pid) {
+            continue;
+        }
+        ComPtr<ISimpleAudioVolume> vol;
+        if (FAILED(ctrl.As(&vol)) || !vol) {
+            continue;
+        }
+
+        // 1. If PID belongs to the incoming active space and was muted by PeekDeck earlier -> unmute!
+        if (in_pids.contains(pid)) {
+            if (g_muted_by_peek_pids.erase(pid) > 0) {
+                (void)vol->SetMute(FALSE, nullptr);
+            }
+            continue;
+        }
+
+        // 2. If PID belongs exclusively to the outgoing space -> mute ONLY if not already user-muted!
+        if (out_pids.contains(pid)) {
+            BOOL already_muted = FALSE;
+            if (SUCCEEDED(vol->GetMute(&already_muted)) && !already_muted) {
+                if (SUCCEEDED(vol->SetMute(TRUE, nullptr))) {
+                    g_muted_by_peek_pids.insert(pid);
+                }
+            }
+        }
+    }
+}
+
+void SystemControls::RestoreMutedProcessesFailSafe() noexcept {
+    std::unordered_set<DWORD> pids;
+    {
+        std::scoped_lock lk(g_muted_pids_mutex);
+        if (g_muted_by_peek_pids.empty()) {
+            return;
+        }
+        pids.swap(g_muted_by_peek_pids);
+    }
+
+    const bool com_init = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+    if (auto sess_enum = QueryAudioSessionEnumerator(); sess_enum) {
+        int count = 0;
+        if (SUCCEEDED(sess_enum->GetCount(&count))) {
+            for (int i = 0; i < count; ++i) {
+                ComPtr<IAudioSessionControl> ctrl;
+                if (FAILED(sess_enum->GetSession(i, &ctrl)) || !ctrl) continue;
+                ComPtr<IAudioSessionControl2> ctrl2;
+                if (FAILED(ctrl.As(&ctrl2)) || !ctrl2) continue;
+                DWORD pid = 0;
+                if (SUCCEEDED(ctrl2->GetProcessId(&pid)) && pids.contains(pid)) {
+                    ComPtr<ISimpleAudioVolume> vol;
+                    if (SUCCEEDED(ctrl.As(&vol)) && vol) {
+                        (void)vol->SetMute(FALSE, nullptr);
+                    }
+                }
+            }
+        }
+    }
+    if (com_init) {
+        CoUninitialize();
+    }
+}
+
+void SystemControls::DismissStartMenuZeroInjection(HWND fallback_focus_hwnd) noexcept {
+    // Zero SendInput calls (100% anti-cheat safe):
+    // Windows 11 Start Menu & Search Host are light-dismiss popups that immediately hide
+    // the moment foreground focus moves to any non-shell window.
+    const HWND fg = GetForegroundWindow();
+    if (!IsNativeShellFlyoutHwnd(fg)) {
+        return;
+    }
+    if (fallback_focus_hwnd != nullptr && IsWindow(fallback_focus_hwnd)) {
+        const DWORD cur_tid = GetCurrentThreadId();
+        const DWORD fg_tid = GetWindowThreadProcessId(fg, nullptr);
+        const bool attached = (fg_tid != 0 && fg_tid != cur_tid)
+            ? (AttachThreadInput(cur_tid, fg_tid, TRUE) != FALSE)
+            : false;
+        SetForegroundWindow(fallback_focus_hwnd);
+        if (attached) {
+            AttachThreadInput(cur_tid, fg_tid, FALSE);
+        }
+    }
+}
+
+bool SystemControls::IsRunningAsAdministrator() noexcept {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) || token == nullptr) {
+        return false;
+    }
+    UniqueHandle guard(token);
+    TOKEN_ELEVATION elev{};
+    DWORD ret_len = 0;
+    if (GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &ret_len)) {
+        return elev.TokenIsElevated != 0;
+    }
+    return false;
+}
+
+bool SystemControls::RelaunchAsAdministrator(HWND main_hwnd) noexcept {
+    if (IsRunningAsAdministrator()) {
+        return false;
+    }
+    wchar_t self_path[MAX_PATH * 2]{};
+    const DWORD len = GetModuleFileNameW(nullptr, self_path, static_cast<DWORD>(std::size(self_path)));
+    if (len == 0 || len >= std::size(self_path)) {
+        return false;
+    }
+
+    // Release desktop hooks cleanly before spawning elevated instance so single-instance mutex hands off!
+    DesktopHost::RestoreNativeIconsFailSafe();
+    RestoreMutedProcessesFailSafe();
+    RestoreNativeTaskbarFailSafe();
+
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.lpVerb = L"runas";
+    sei.lpFile = self_path;
+    sei.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&sei) != FALSE) {
+        if (main_hwnd != nullptr && IsWindow(main_hwnd)) {
+            PostMessageW(main_hwnd, WM_CLOSE, 0, 0);
+        }
+        return true;
+    }
+    return false;
 }
 
 } // namespace peek::platform

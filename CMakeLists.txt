@@ -14,7 +14,10 @@ add_library(peek_core STATIC
     src/core/log.cpp
     src/core/deck_model.cpp
     src/core/layout_store.cpp
+    src/core/composite_group.cpp
+    src/core/swipe_pager.cpp
     src/core/ribbon_layout.cpp
+    src/core/space_manager.cpp
     src/core/shell_models.cpp
 )
 target_include_directories(peek_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -32,6 +35,8 @@ add_library(peek_platform STATIC
     src/platform/drop_target.cpp
     src/platform/desktop_watcher.cpp
     src/platform/dwm_thumbnail.cpp
+    src/platform/panic_raw_input.cpp
+    src/platform/win_event_guard.cpp
     src/platform/window_tracker.cpp
     src/platform/system_controls.cpp
 )
@@ -40,6 +45,7 @@ target_link_libraries(peek_platform
     PUBLIC peek_core
     PRIVATE
         user32
+        advapi32
         gdi32
         imm32
         shell32
@@ -79,6 +85,7 @@ target_link_libraries(peek_render
         dcomp
         dwmapi
         user32
+        advapi32
         gdi32
         windowscodecs
         coremessaging
@@ -104,6 +111,7 @@ target_link_libraries(peek_ui
         dwrite
         dcomp
         dwmapi
+        imm32
         user32
 )
 peek_apply_compiler_settings(peek_ui)
@@ -136,6 +144,28 @@ if(MSVC)
         COMMENT "Embedding PerMonitorV2 manifest into PeekDeck.exe"
     )
     set_property(SOURCE assets/PeekDeck.manifest PROPERTY HEADER_FILE_ONLY TRUE)
+endif()
+
+add_executable(PeekDeckGuard WIN32
+    src/app/guard_main.cpp
+    assets/PeekDeck.manifest
+)
+target_link_libraries(PeekDeckGuard PRIVATE
+    peek_platform
+    peek_core
+    advapi32
+    ole32
+    user32
+    shell32
+)
+peek_apply_compiler_settings(PeekDeckGuard)
+
+if(MSVC)
+    target_link_options(PeekDeckGuard PRIVATE /MANIFEST:NO)
+    add_custom_command(TARGET PeekDeckGuard POST_BUILD
+        COMMAND mt.exe -nologo -manifest "${CMAKE_CURRENT_SOURCE_DIR}/assets/PeekDeck.manifest" "-outputresource:$<TARGET_FILE:PeekDeckGuard>;#1"
+        COMMENT "Embedding PerMonitorV2 manifest into PeekDeckGuard.exe"
+    )
 endif()
 
 # ==============================================================================

@@ -5,6 +5,7 @@
 #include "platform/shell_context_menu.hpp"
 #include "platform/system_controls.hpp"
 #include "platform/win32_raii.hpp"
+#include "platform/window_tracker.hpp"
 #include "ui/desktop_canvas.hpp"
 
 #include <windows.h>
@@ -16,6 +17,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <cwchar>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -37,8 +39,10 @@ std::wstring GetAppDataDir() {
 }
 
 LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ex_info) noexcept {
-    // CRITICAL FAIL-SAFE: Always restore native Windows desktop icons, taskbar & DWM Peek state before exiting!
+    // CRITICAL FAIL-SAFE: Always restore native Windows desktop icons, taskbar, isolated tabs, muted audio & DWM Peek state!
     peek::platform::DwmLivePreviewSession::ForceDeactivateGlobal();
+    peek::platform::WindowTracker::RestoreIsolatedWindowsFailSafe();
+    peek::platform::SystemControls::RestoreMutedProcessesFailSafe();
     peek::platform::DesktopHost::RestoreNativeIconsFailSafe();
     peek::platform::SystemControls::RestoreNativeTaskbarFailSafe();
 
@@ -205,20 +209,133 @@ struct ScopedOleInit {
     ScopedOleInit& operator=(const ScopedOleInit&) = delete;
 };
 
+std::wstring BuildSingleInstanceMutexName() {
+    std::wstring mutex_name = L"Local\\PeekDeck_SingleInstance_v1";
+    if (HDESK hdesk = GetThreadDesktop(GetCurrentThreadId()); hdesk != nullptr) {
+        wchar_t dname[64]{};
+        DWORD needed = 0;
+        if (GetUserObjectInformationW(hdesk, UOI_NAME, dname, sizeof(dname), &needed) && dname[0] != L'\0') {
+            for (wchar_t& ch : dname) {
+                if (ch == L'\\' || ch == L'/') ch = L'_';
+            }
+            mutex_name += L"_";
+            mutex_name += dname;
+        }
+    }
+    return mutex_name;
+}
+
+void SpawnOutOfProcessFailSafeGuard() noexcept {
+    wchar_t self_path[MAX_PATH * 2]{};
+    const DWORD len = GetModuleFileNameW(nullptr, self_path, static_cast<DWORD>(std::size(self_path)));
+    if (len == 0 || len >= std::size(self_path)) {
+        return;
+    }
+
+    const DWORD my_pid = GetCurrentProcessId();
+    const std::filesystem::path self_fs(self_path);
+    const std::filesystem::path guard_fs = self_fs.parent_path() / L"PeekDeckGuard.exe";
+
+    std::error_code ec;
+    std::wstring app_exe;
+    std::wstring cmd_str;
+    if (std::filesystem::exists(guard_fs, ec)) {
+        app_exe = guard_fs.wstring();
+        cmd_str = std::format(L"\"{}\" {}", app_exe, my_pid);
+    } else {
+        app_exe = self_path;
+        cmd_str = std::format(L"\"{}\" --watchdog {}", app_exe, my_pid);
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> mutable_cmd(cmd_str.begin(), cmd_str.end());
+    mutable_cmd.push_back(L'\0');
+
+    // Try CREATE_BREAKAWAY_FROM_JOB first so Task Manager group-kill won't terminate the guard;
+    // fall back to CREATE_NO_WINDOW when running inside a non-breakaway Job Object.
+    BOOL spawned = CreateProcessW(
+        app_exe.c_str(),
+        mutable_cmd.data(),
+        nullptr,
+        nullptr,
+        FALSE,
+        CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW,
+        nullptr,
+        nullptr,
+        &si,
+        &pi);
+    if (!spawned) {
+        mutable_cmd.assign(cmd_str.begin(), cmd_str.end());
+        mutable_cmd.push_back(L'\0');
+        spawned = CreateProcessW(
+            app_exe.c_str(),
+            mutable_cmd.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            CREATE_NO_WINDOW,
+            nullptr,
+            nullptr,
+            &si,
+            &pi);
+    }
+    if (spawned) {
+        if (pi.hThread != nullptr) CloseHandle(pi.hThread);
+        if (pi.hProcess != nullptr) CloseHandle(pi.hProcess);
+    }
+}
+
+int RunSelfWatchdogFallback(std::wstring_view tail) noexcept {
+    while (!tail.empty() && tail.front() == L' ') {
+        tail.remove_prefix(1);
+    }
+    const std::wstring s(tail);
+    wchar_t* end_ptr = nullptr;
+    const unsigned long raw_pid = std::wcstoul(s.c_str(), &end_ptr, 10);
+    if (raw_pid == 0UL || raw_pid == GetCurrentProcessId()) {
+        return 0;
+    }
+    if (HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(raw_pid)); parent != nullptr) {
+        (void)WaitForSingleObject(parent, INFINITE);
+        CloseHandle(parent);
+    }
+    const std::wstring mutex_name = BuildSingleInstanceMutexName();
+    peek::platform::UniqueHandle live_mtx(OpenMutexW(SYNCHRONIZE, FALSE, mutex_name.c_str()));
+    if (live_mtx) {
+        return 0;
+    }
+    peek::platform::WindowTracker::RecoverStaleIsolatedWindowsOnStartup();
+    peek::platform::DesktopHost::RecoverStaleNativeIconsOnStartup();
+    peek::platform::SystemControls::RecoverStaleTaskbarOnStartup();
+    return 0;
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmd_line, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    const std::wstring args = cmd_line != nullptr ? std::wstring(cmd_line) : std::wstring();
+    if (const auto wd_pos = args.find(L"--watchdog"); wd_pos != std::wstring::npos) {
+        return RunSelfWatchdogFallback(std::wstring_view(args).substr(wd_pos + 10));
+    }
+
     SetUnhandledExceptionFilter(&CrashFilter);
     std::atexit(&peek::platform::DwmLivePreviewSession::ForceDeactivateGlobal);
+    std::atexit(&peek::platform::WindowTracker::RestoreIsolatedWindowsFailSafe);
+    std::atexit(&peek::platform::SystemControls::RestoreMutedProcessesFailSafe);
     std::atexit(&peek::platform::DesktopHost::RestoreNativeIconsFailSafe);
     std::atexit(&peek::platform::SystemControls::RestoreNativeTaskbarFailSafe);
 
     ScopedOleInit ole_init;
+    peek::platform::DesktopHost::RecoverStaleNativeIconsOnStartup();
+    peek::platform::SystemControls::RecoverStaleTaskbarOnStartup();
+    peek::platform::WindowTracker::RecoverStaleIsolatedWindowsOnStartup();
     peek::platform::EnableDarkContextMenus(true);
     const std::wstring app_dir = GetAppDataDir();
     peek::core::Logger::Instance().SetLogFile(peek::platform::WideToUtf8(app_dir + L"\\peekdeck.log"));
     peek::core::LogInfo("PeekDeck starting...");
 
-    const std::wstring args = cmd_line != nullptr ? std::wstring(cmd_line) : std::wstring();
     const bool bench_mode = args.find(L"--bench") != std::wstring::npos;
     const bool start_native =
         args.find(L"--native") != std::wstring::npos ||
@@ -235,22 +352,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmd_line, int) {
         return RunBenchmark(instance, report_path);
     }
 
-    std::wstring mutex_name = L"Local\\PeekDeck_SingleInstance_v1";
-    if (HDESK hdesk = GetThreadDesktop(GetCurrentThreadId()); hdesk != nullptr) {
-        wchar_t dname[64]{};
-        DWORD needed = 0;
-        if (GetUserObjectInformationW(hdesk, UOI_NAME, dname, sizeof(dname), &needed) && dname[0] != L'\0') {
-            for (wchar_t& ch : dname) {
-                if (ch == L'\\' || ch == L'/') ch = L'_';
-            }
-            mutex_name += L"_";
-            mutex_name += dname;
-        }
-    }
+    const std::wstring mutex_name = BuildSingleInstanceMutexName();
     peek::platform::UniqueHandle single_mutex(CreateMutexW(nullptr, TRUE, mutex_name.c_str()));
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         peek::core::LogInfo("PeekDeck already running on this desktop; exiting duplicate launch.");
         return 0;
+    }
+
+    if (!start_native) {
+        SpawnOutOfProcessFailSafeGuard();
     }
 
     peek::ui::DesktopCanvasWindow desktop;
@@ -303,6 +413,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmd_line, int) {
     }
 
 exit_loop:
+    peek::platform::WindowTracker::RestoreIsolatedWindowsFailSafe();
+    peek::platform::SystemControls::RestoreMutedProcessesFailSafe();
     peek::platform::DesktopHost::RestoreNativeIconsFailSafe();
     peek::platform::SystemControls::RestoreNativeTaskbarFailSafe();
     peek::core::LogInfo("PeekDeck exited cleanly.");

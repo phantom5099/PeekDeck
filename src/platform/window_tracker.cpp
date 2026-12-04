@@ -2,14 +2,21 @@
 
 #include "platform/desktop_host.hpp"
 #include "platform/encoding.hpp"
+#include "platform/win_event_guard.hpp"
 
 #include <dwmapi.h>
+#include <knownfolders.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <unordered_set>
 
 namespace peek::platform {
 
@@ -290,9 +297,21 @@ void WindowTracker::ActivateWindow(HWND hwnd) noexcept {
     if (attached_fg) AttachThreadInput(cur_tid, fg_tid, FALSE);
 }
 
-void WindowTracker::ToggleShowDesktop(DWORD exclude_pid) noexcept {
-    static std::vector<HWND> s_saved_z_order;
+namespace {
 
+std::uint32_t g_show_desktop_space_id = 0;
+std::size_t g_show_desktop_wf_idx = 0;
+std::vector<HWND> g_show_desktop_saved_z_order;
+
+} // namespace
+
+void WindowTracker::ResetShowDesktopState() noexcept {
+    g_show_desktop_space_id = 0;
+    g_show_desktop_wf_idx = 0;
+    g_show_desktop_saved_z_order.clear();
+}
+
+void WindowTracker::ToggleShowDesktop(DWORD exclude_pid) noexcept {
     struct CollectCtx {
         DWORD exclude_pid;
         std::vector<HWND> visible_hwnds;
@@ -310,8 +329,10 @@ void WindowTracker::ToggleShowDesktop(DWORD exclude_pid) noexcept {
         reinterpret_cast<LPARAM>(&ctx));
 
     if (!ctx.visible_hwnds.empty()) {
-        s_saved_z_order = std::move(ctx.visible_hwnds);
-        for (HWND h : s_saved_z_order) {
+        g_show_desktop_space_id = 0;
+        g_show_desktop_wf_idx = 0;
+        g_show_desktop_saved_z_order = std::move(ctx.visible_hwnds);
+        for (HWND h : g_show_desktop_saved_z_order) {
             if (IsWindow(h) && !IsIconic(h)) {
                 ShowWindow(h, SW_SHOWMINNOACTIVE);
             }
@@ -319,9 +340,9 @@ void WindowTracker::ToggleShowDesktop(DWORD exclude_pid) noexcept {
         return;
     }
 
-    if (!s_saved_z_order.empty()) {
+    if (g_show_desktop_space_id == 0 && !g_show_desktop_saved_z_order.empty()) {
         HWND top_focus = nullptr;
-        for (auto it = s_saved_z_order.rbegin(); it != s_saved_z_order.rend(); ++it) {
+        for (auto it = g_show_desktop_saved_z_order.rbegin(); it != g_show_desktop_saved_z_order.rend(); ++it) {
             HWND h = *it;
             if (h != nullptr && IsWindow(h)) {
                 if (IsIconic(h)) {
@@ -330,17 +351,97 @@ void WindowTracker::ToggleShowDesktop(DWORD exclude_pid) noexcept {
                 top_focus = h;
             }
         }
-        s_saved_z_order.clear();
+        g_show_desktop_saved_z_order.clear();
         if (top_focus != nullptr) {
             ActivateWindow(top_focus);
         }
     }
 }
 
+bool WindowTracker::ToggleShowDesktopForSpace(
+    std::uint32_t space_id,
+    std::size_t workflow_index,
+    const std::vector<HWND>& allowed_workflow_hwnds,
+    DWORD exclude_pid) noexcept {
+    std::unordered_set<std::uintptr_t> allowed_set;
+    allowed_set.reserve(allowed_workflow_hwnds.size());
+    for (HWND h : allowed_workflow_hwnds) {
+        if (h != nullptr && IsWindow(h)) {
+            allowed_set.insert(reinterpret_cast<std::uintptr_t>(h));
+        }
+    }
+
+    // Strict isolation: if the active desktop's active workflow has ZERO windows, do NOTHING!
+    // Never touch or restore windows belonging to any other isolated desktop or workflow!
+    if (allowed_set.empty()) {
+        if (g_show_desktop_space_id == space_id && g_show_desktop_wf_idx == workflow_index) {
+            ResetShowDesktopState();
+        }
+        return false;
+    }
+
+    struct ScopedCollectCtx {
+        DWORD exclude_pid;
+        const std::unordered_set<std::uintptr_t>* allowed;
+        std::vector<HWND> visible_hwnds;
+    } ctx{exclude_pid, &allowed_set, {}};
+
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<ScopedCollectCtx*>(lp);
+            if (!c->allowed->contains(reinterpret_cast<std::uintptr_t>(hwnd))) {
+                return TRUE;
+            }
+            if (!IsUserAltTabWindow(hwnd, c->exclude_pid) || IsIconic(hwnd)) {
+                return TRUE;
+            }
+            c->visible_hwnds.push_back(hwnd);
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+
+    ScopedProgrammaticWindowOp guard(320ULL);
+
+    if (!ctx.visible_hwnds.empty()) {
+        g_show_desktop_space_id = space_id;
+        g_show_desktop_wf_idx = workflow_index;
+        g_show_desktop_saved_z_order = std::move(ctx.visible_hwnds);
+        for (HWND h : g_show_desktop_saved_z_order) {
+            if (IsWindow(h) && !IsIconic(h)) {
+                ShowWindow(h, SW_SHOWMINNOACTIVE);
+            }
+        }
+        return false;
+    }
+
+    if (g_show_desktop_space_id == space_id &&
+        g_show_desktop_wf_idx == workflow_index &&
+        !g_show_desktop_saved_z_order.empty()) {
+        HWND top_focus = nullptr;
+        for (auto it = g_show_desktop_saved_z_order.rbegin(); it != g_show_desktop_saved_z_order.rend(); ++it) {
+            HWND h = *it;
+            if (h != nullptr && IsWindow(h) && allowed_set.contains(reinterpret_cast<std::uintptr_t>(h))) {
+                if (IsIconic(h)) {
+                    ShowWindow(h, SW_RESTORE);
+                }
+                top_focus = h;
+            }
+        }
+        ResetShowDesktopState();
+        if (top_focus != nullptr) {
+            ActivateWindow(top_focus);
+            return true;
+        }
+    }
+    return false;
+}
+
 void WindowTracker::ApplyWorkflowSwitch(
     const std::vector<HWND>& active_workflow_hwnds,
     const std::vector<HWND>& other_workflow_hwnds,
     HWND focus_hwnd) noexcept {
+    ResetShowDesktopState();
+    ScopedProgrammaticWindowOp guard;
     // 100% crash-safe: minimize inactive workflows instead of hiding them,
     // so windows are NEVER lost from the Windows taskbar even on abrupt termination.
     for (HWND h : other_workflow_hwnds) {
@@ -360,6 +461,345 @@ void WindowTracker::ApplyWorkflowSwitch(
         ActivateWindow(focus_hwnd);
     } else if (!active_workflow_hwnds.empty() && IsWindow(active_workflow_hwnds.front())) {
         ActivateWindow(active_workflow_hwnds.front());
+    }
+}
+
+namespace {
+
+std::mutex g_isolated_tabs_mutex;
+std::unordered_set<std::uintptr_t> g_isolated_tab_hwnds;
+
+std::filesystem::path GetIsolatedTabsBackupPath() noexcept {
+    PWSTR raw = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw)) && raw != nullptr) {
+        UniqueCoTaskMem<wchar_t> guard(raw);
+        std::filesystem::path dir = std::filesystem::path(raw) / L"PeekDeck";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        return dir / L"isolated_tabs.bak";
+    }
+    return L"isolated_tabs.bak";
+}
+
+void PersistIsolatedTabsSnapshotLocked() noexcept {
+    const auto p = GetIsolatedTabsBackupPath();
+    if (g_isolated_tab_hwnds.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(p, ec);
+        return;
+    }
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    if (!out) return;
+    for (std::uintptr_t v : g_isolated_tab_hwnds) {
+        out << static_cast<unsigned long long>(v) << "\n";
+    }
+}
+
+ComPtr<ITaskbarList> CreateTaskbarListInstance() noexcept {
+    ComPtr<ITaskbarList> tbl;
+    if (SUCCEEDED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&tbl))) && tbl) {
+        if (SUCCEEDED(tbl->HrInit())) {
+            return tbl;
+        }
+    }
+    return {};
+}
+
+void MinimizeWindowInstantOrSmooth(HWND hwnd, bool instant_no_animation) noexcept {
+    if (hwnd == nullptr || !IsWindow(hwnd) || IsIconic(hwnd)) {
+        return;
+    }
+    BOOL disable_trans = TRUE;
+    if (instant_no_animation) {
+        (void)DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable_trans, sizeof(disable_trans));
+    }
+
+    ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+    if (!IsIconic(hwnd)) {
+        // Fallback for stubborn fullscreen borderless / DX12 / Vulkan game windows
+        PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+    }
+
+    if (instant_no_animation) {
+        BOOL restore_trans = FALSE;
+        (void)DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &restore_trans, sizeof(restore_trans));
+    }
+}
+
+RECT CompensateWin11FrameBounds(HWND hwnd, core::PxRect desired_visual) noexcept {
+    RECT win_rc{};
+    RECT ext_rc{};
+    int pad_left = 0;
+    int pad_top = 0;
+    int pad_right = 0;
+    int pad_bottom = 0;
+    if (GetWindowRect(hwnd, &win_rc) &&
+        SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext_rc, sizeof(ext_rc))) &&
+        ext_rc.right > ext_rc.left && ext_rc.bottom > ext_rc.top) {
+        pad_left = ext_rc.left - win_rc.left;
+        pad_top = ext_rc.top - win_rc.top;
+        pad_right = win_rc.right - ext_rc.right;
+        pad_bottom = win_rc.bottom - ext_rc.bottom;
+    }
+    return RECT{
+        desired_visual.x - pad_left,
+        desired_visual.y - pad_top,
+        desired_visual.x + desired_visual.width + pad_right,
+        desired_visual.y + desired_visual.height + pad_bottom,
+    };
+}
+
+} // namespace
+
+core::PxRect WindowTracker::GetWindowVisualBoundsPx(HWND hwnd) noexcept {
+    if (hwnd == nullptr || !IsWindow(hwnd)) {
+        return {};
+    }
+    const RECT rc = GetVisualBounds(hwnd);
+    return {rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top};
+}
+
+void WindowTracker::ApplySpaceIsolationSwitch(
+    const std::vector<HWND>& active_workflow_hwnds,
+    const std::vector<HWND>& inactive_hwnds,
+    const std::vector<HWND>& active_space_all_hwnds,
+    const std::vector<HWND>& other_spaces_hwnds,
+    HWND focus_hwnd,
+    bool instant_no_animation) noexcept {
+    ResetShowDesktopState();
+    ScopedProgrammaticWindowOp guard(280ULL);
+
+    for (HWND h : inactive_hwnds) {
+        MinimizeWindowInstantOrSmooth(h, instant_no_animation);
+    }
+
+    if (auto tbl = CreateTaskbarListInstance(); tbl) {
+        std::scoped_lock lk(g_isolated_tabs_mutex);
+        for (HWND h : other_spaces_hwnds) {
+            if (h != nullptr && IsWindow(h)) {
+                (void)tbl->DeleteTab(h);
+                g_isolated_tab_hwnds.insert(reinterpret_cast<std::uintptr_t>(h));
+            }
+        }
+        for (HWND h : active_space_all_hwnds) {
+            const auto key = reinterpret_cast<std::uintptr_t>(h);
+            if (g_isolated_tab_hwnds.erase(key) > 0 && h != nullptr && IsWindow(h)) {
+                (void)tbl->AddTab(h);
+            }
+        }
+        PersistIsolatedTabsSnapshotLocked();
+    }
+
+    for (auto it = active_workflow_hwnds.rbegin(); it != active_workflow_hwnds.rend(); ++it) {
+        HWND h = *it;
+        if (h != nullptr && IsWindow(h) && h != focus_hwnd && IsIconic(h)) {
+            if (instant_no_animation) {
+                BOOL dis = TRUE;
+                (void)DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &dis, sizeof(dis));
+                ShowWindow(h, SW_SHOWNOACTIVATE);
+                BOOL en = FALSE;
+                (void)DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &en, sizeof(en));
+            } else {
+                ShowWindow(h, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+
+    if (focus_hwnd != nullptr && IsWindow(focus_hwnd)) {
+        ActivateWindow(focus_hwnd);
+    } else if (!active_workflow_hwnds.empty() && IsWindow(active_workflow_hwnds.front())) {
+        ActivateWindow(active_workflow_hwnds.front());
+    }
+}
+
+void WindowTracker::ApplyCompositeGroupAtomic(
+    core::CompositeGroup& group,
+    float gap_dip,
+    bool activate_focused_pane) noexcept {
+    if (group.panes.size() < core::CompositeLayoutEngine::kMinCompositePanes) {
+        return;
+    }
+    ScopedProgrammaticWindowOp guard(300ULL);
+
+    HWND ref_hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(group.panes.front().native_id));
+    HMONITOR mon = (ref_hwnd != nullptr && IsWindow(ref_hwnd))
+        ? MonitorFromWindow(ref_hwnd, MONITOR_DEFAULTTONEAREST)
+        : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    core::PxRect work_px = DesktopHost::GetPrimaryWorkAreaPx();
+    if (GetMonitorInfoW(mon, &mi)) {
+        work_px = {
+            mi.rcWork.left,
+            mi.rcWork.top,
+            mi.rcWork.right - mi.rcWork.left,
+            mi.rcWork.bottom - mi.rcWork.top,
+        };
+    }
+
+    const float dpi = (ref_hwnd != nullptr && IsWindow(ref_hwnd))
+        ? DesktopHost::GetWindowDpiScale(ref_hwnd)
+        : 1.0f;
+    const std::int32_t gap_px = std::max<std::int32_t>(4, static_cast<std::int32_t>(std::lround(gap_dip * dpi)));
+    const auto targets = core::CompositeLayoutEngine::ComputeTargetVisualRects(group.spec, work_px, gap_px);
+    if (targets.size() != group.panes.size()) {
+        return;
+    }
+
+    group.work_area_snapshot_px = work_px;
+
+    // 1. Restore any minimized or maximized panes cleanly without animation lag
+    for (auto& pane : group.panes) {
+        HWND h = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(pane.native_id));
+        if (h == nullptr || !IsWindow(h)) continue;
+        if (IsIconic(h) || IsZoomed(h)) {
+            BOOL dis = TRUE;
+            (void)DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &dis, sizeof(dis));
+            ShowWindow(h, SW_SHOWNOACTIVATE);
+            if (IsZoomed(h) || IsIconic(h)) {
+                ShowWindow(h, SW_RESTORE);
+            }
+            BOOL en = FALSE;
+            (void)DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &en, sizeof(en));
+        }
+    }
+
+    // 2. Single atomic DeferWindowPos pass positioning all 2/3/4 panes at HWND_TOP together
+    HDWP hdwp = BeginDeferWindowPos(static_cast<int>(group.panes.size()));
+    for (std::size_t i = 0; i < group.panes.size(); ++i) {
+        auto& pane = group.panes[i];
+        pane.expected_visual_px = targets[i];
+        pane.has_calibrated = false;
+
+        HWND h = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(pane.native_id));
+        if (h == nullptr || !IsWindow(h)) continue;
+        const RECT win_rc = CompensateWin11FrameBounds(h, targets[i]);
+        const int x = win_rc.left;
+        const int y = win_rc.top;
+        const int w = std::max<int>(60, win_rc.right - win_rc.left);
+        const int h_px = std::max<int>(40, win_rc.bottom - win_rc.top);
+
+        if (hdwp != nullptr) {
+            hdwp = DeferWindowPos(
+                hdwp,
+                h,
+                HWND_TOP,
+                x,
+                y,
+                w,
+                h_px,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        } else {
+            SetWindowPos(h, HWND_TOP, x, y, w, h_px, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
+    if (hdwp != nullptr) {
+        (void)EndDeferWindowPos(hdwp);
+    }
+
+    if (activate_focused_pane && !group.panes.empty()) {
+        const std::size_t fp = std::min(group.focused_pane, group.panes.size() - 1U);
+        HWND focus_h = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(group.panes[fp].native_id));
+        if (focus_h != nullptr && IsWindow(focus_h)) {
+            ActivateWindow(focus_h);
+        }
+    }
+}
+
+void WindowTracker::CalibrateCompositeGroupBounds(core::CompositeGroup& group) noexcept {
+    for (auto& pane : group.panes) {
+        HWND h = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(pane.native_id));
+        if (h == nullptr || !IsWindow(h) || IsIconic(h) || IsZoomed(h)) {
+            continue;
+        }
+        const core::PxRect live = GetWindowVisualBoundsPx(h);
+        if (live.width > 20 && live.height > 20 &&
+            std::abs(live.x - pane.expected_visual_px.x) <= 48 &&
+            std::abs(live.y - pane.expected_visual_px.y) <= 48 &&
+            std::abs(live.width - pane.expected_visual_px.width) <= 64 &&
+            std::abs(live.height - pane.expected_visual_px.height) <= 64) {
+            pane.calibrated_visual_px = live;
+            pane.has_calibrated = true;
+        }
+    }
+}
+
+void WindowTracker::RestoreIsolatedWindowsFailSafe() noexcept {
+    std::vector<HWND> to_restore;
+    {
+        std::scoped_lock lk(g_isolated_tabs_mutex);
+        to_restore.reserve(g_isolated_tab_hwnds.size());
+        for (std::uintptr_t v : g_isolated_tab_hwnds) {
+            to_restore.push_back(reinterpret_cast<HWND>(v));
+        }
+        g_isolated_tab_hwnds.clear();
+        std::error_code ec;
+        std::filesystem::remove(GetIsolatedTabsBackupPath(), ec);
+    }
+    if (to_restore.empty()) {
+        return;
+    }
+
+    const bool com_init = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+    if (auto tbl = CreateTaskbarListInstance(); tbl) {
+        for (HWND h : to_restore) {
+            if (h != nullptr && IsWindow(h)) {
+                (void)tbl->AddTab(h);
+            }
+        }
+    }
+    if (com_init) {
+        CoUninitialize();
+    }
+}
+
+void WindowTracker::RecoverStaleIsolatedWindowsOnStartup() noexcept {
+    const auto p = GetIsolatedTabsBackupPath();
+    std::error_code ec;
+    if (!std::filesystem::exists(p, ec)) {
+        return;
+    }
+    std::ifstream in(p, std::ios::binary);
+    std::vector<HWND> stale;
+    unsigned long long raw_val = 0;
+    while (in >> raw_val) {
+        if (raw_val != 0) {
+            stale.push_back(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(raw_val)));
+        }
+    }
+    in.close();
+    std::filesystem::remove(p, ec);
+
+    if (!stale.empty()) {
+        if (auto tbl = CreateTaskbarListInstance(); tbl) {
+            for (HWND h : stale) {
+                if (h != nullptr && IsWindow(h)) {
+                    (void)tbl->AddTab(h);
+                }
+            }
+        }
+    }
+}
+
+void WindowTracker::UnisolateWindows(const std::vector<HWND>& hwnds) noexcept {
+    if (hwnds.empty()) {
+        return;
+    }
+    if (auto tbl = CreateTaskbarListInstance(); tbl) {
+        std::scoped_lock lk(g_isolated_tabs_mutex);
+        bool changed = false;
+        for (HWND h : hwnds) {
+            const auto key = reinterpret_cast<std::uintptr_t>(h);
+            if (g_isolated_tab_hwnds.erase(key) > 0) {
+                changed = true;
+                if (h != nullptr && IsWindow(h)) {
+                    (void)tbl->AddTab(h);
+                }
+            }
+        }
+        if (changed) {
+            PersistIsolatedTabsSnapshotLocked();
+        }
     }
 }
 

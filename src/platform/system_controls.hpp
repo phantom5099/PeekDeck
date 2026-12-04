@@ -72,12 +72,14 @@ public:
     static void MediaNextTrack() noexcept;
     static void MediaPrevTrack() noexcept;
 
-    // Safe native Windows taskbar visibility control with guaranteed fail-safe restore.
+    // Safe native Windows taskbar visibility control with guaranteed fail-safe restore
+    // (NEVER modifies Windows' persistent `ABS_AUTOHIDE` user setting!).
     static void SetNativeTaskbarHidden(bool hidden) noexcept;
     static void MaintainHiddenTaskbarWorkArea() noexcept;
     static void SyncHiddenTaskbarAfterOverflow() noexcept;
     [[nodiscard]] static bool IsNativeTaskbarHidden() noexcept;
     static void RestoreNativeTaskbarFailSafe() noexcept;
+    static void RecoverStaleTaskbarOnStartup() noexcept;
 
     // Native Windows 11 System Tray Overflow (^) + Background Tray Apps management
     static bool ToggleNativeTrayOverflow() noexcept;
@@ -108,6 +110,19 @@ public:
 
     // Reads user's real pinned Windows taskbar apps as initial Dock favorites
     [[nodiscard]] static std::vector<core::DockPinnedApp> DiscoverWindowsPinnedTaskbarApps();
+
+    // Per-process stealth audio session muter for Isolated Desktops & Panic Switch:
+    // Mutes ONLY processes owning `outgoing_space_hwnds` (leaving master volume icon untouched!)
+    // and automatically unmutes processes returning to focus in `incoming_space_hwnds`.
+    static void ApplySpaceAudioIsolation(
+        const std::vector<HWND>& outgoing_space_hwnds,
+        const std::vector<HWND>& incoming_space_hwnds) noexcept;
+    static void RestoreMutedProcessesFailSafe() noexcept;
+
+    // Zero-SendInput Start Menu dismissal (anti-cheat clean) + Administrator elevation helpers
+    static void DismissStartMenuZeroInjection(HWND fallback_focus_hwnd) noexcept;
+    [[nodiscard]] static bool IsRunningAsAdministrator() noexcept;
+    static bool RelaunchAsAdministrator(HWND main_hwnd) noexcept;
 
     // App data helper for shell_config.json / dock_pins.json
     [[nodiscard]] static std::string GetAppDataFileUtf8(std::string_view filename);

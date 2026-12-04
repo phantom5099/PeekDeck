@@ -43,6 +43,7 @@ public:
 
     // Safe to call from crash handler / atexit / destructor.
     static void RestoreNativeIconsFailSafe() noexcept;
+    static void RecoverStaleNativeIconsOnStartup() noexcept;
 
     [[nodiscard]] static core::PxRect GetPrimaryMonitorRectPx() noexcept;
     [[nodiscard]] static core::PxRect GetPrimaryWorkAreaPx() noexcept;

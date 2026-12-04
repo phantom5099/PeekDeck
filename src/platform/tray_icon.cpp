@@ -1,5 +1,6 @@
 #include "platform/tray_icon.hpp"
 
+#include "platform/desktop_host.hpp"
 #include "platform/win32_raii.hpp"
 
 namespace peek::platform {
@@ -21,7 +22,7 @@ core::Status TrayIcon::Create(HWND owner_hwnd, bool peek_desktop_active) noexcep
     wcscpy_s(
         nid_.szTip,
         peek_desktop_active
-            ? L"PeekDeck（当前：PeekDeck 桌面 · 左键或 Ctrl+Alt+D 切换）"
+            ? L"PeekDeck（连按三下 Esc 紧急切回安全桌面 · Alt+~ 总览）"
             : L"PeekDeck（当前：原生桌面 · 左键或 Ctrl+Alt+D 切换）");
 
     if (!Shell_NotifyIconW(NIM_ADD, &nid_)) {
@@ -37,7 +38,7 @@ void TrayIcon::UpdateTooltip(bool peek_desktop_active) noexcept {
     wcscpy_s(
         nid_.szTip,
         peek_desktop_active
-            ? L"PeekDeck（当前：PeekDeck 桌面 · 左键或 Ctrl+Alt+D 切换）"
+            ? L"PeekDeck（连按三下 Esc 紧急切回安全桌面 · Alt+~ 总览）"
             : L"PeekDeck（当前：原生桌面 · 左键或 Ctrl+Alt+D 切换）");
     Shell_NotifyIconW(NIM_MODIFY, &nid_);
 }
@@ -53,13 +54,20 @@ void TrayIcon::ShowContextMenu(
     HWND owner_hwnd,
     bool peek_desktop_active,
     bool hud_visible,
+    bool is_admin,
     const core::ShellModulesConfig& cfg) const noexcept {
     UniqueHmenu menu(CreatePopupMenu());
     if (!menu) {
         return;
     }
 
-    AppendMenuW(menu.get(), MF_STRING, kTrayCmdOpenRibbon, L"窗口流总览 (Alt+~)");
+    AppendMenuW(menu.get(), MF_STRING, kTrayCmdOpenRibbon, L"隔离桌面与工作流总览 (Alt+~)");
+    AppendMenuW(menu.get(), MF_STRING, kTrayCmdPanicSwitchNow, L"⚡ 紧急切换至安全桌面 (连按三下 Esc / Ctrl+Alt+Space)");
+    if (!is_admin) {
+        AppendMenuW(menu.get(), MF_STRING, kTrayCmdRelaunchAdmin, L"🛡️ 以管理员身份重启（兼容管理员权限游戏）");
+    } else {
+        AppendMenuW(menu.get(), MF_STRING | MF_GRAYED, 0, L"🛡️ 当前已运行于管理员权限（反作弊零钩子模式）");
+    }
     AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
     AppendMenuW(
         menu.get(),

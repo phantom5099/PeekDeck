@@ -513,6 +513,9 @@ void BottomDockBar::RefreshState() {
     std::vector<PolledGroup> groups;
     auto live_wins = platform::WindowTracker::EnumerateUserWindows(GetCurrentProcessId());
     for (const auto& tw : live_wins) {
+        if (callbacks_.is_window_in_active_space && !callbacks_.is_window_in_active_space(tw.hwnd)) {
+            continue;
+        }
         const std::string proc_key = LowerAscii(!tw.process_name_utf8.empty() ? tw.process_name_utf8 : tw.title_utf8);
         const std::string exe_norm = core::DockPinStore::NormalizePathKey(tw.exe_path_utf8);
         bool merged = false;
@@ -662,8 +665,15 @@ void BottomDockBar::RepositionWindows() {
     const core::DipRect area_dip = core::ToDip(area_px, dpi);
 
     // Bottom-Right Liquid Glass Capsule (Native Win11 side-by-side IME Mode + Language | 2-line Clock/Date | Wi-Fi+Vol+Bat% | Power)
-    const bool has_bat = telemetry_.battery_percent >= 0;
-    const float st_w = has_bat ? 327.0f : 281.0f;
+    float quick_w = 51.0f;
+    if (telemetry_.battery_percent >= 100) {
+        quick_w = 99.5f;
+    } else if (telemetry_.battery_percent >= 10) {
+        quick_w = 93.5f;
+    } else if (telemetry_.battery_percent >= 0) {
+        quick_w = 87.5f;
+    }
+    const float st_w = 208.0f + quick_w;
     status_card_dip_ = {st_w, kStatusCardH};
 
     // Main Center Tahoe Liquid Glass Dock (pure running apps + right-side Favorites button)
@@ -973,15 +983,15 @@ void BottomDockBar::RenderStatus() {
     st_mode_rect_ = {5.0f, 6.0f, 18.0f, h - 12.0f};
     st_tray_rect_ = {24.0f, 5.0f, 24.0f, h - 10.0f};
     if (ime_snapshot_.has_mode_badge && !ime_snapshot_.mode_badge_utf8.empty()) {
-        st_ime_mode_rect_ = {50.0f, 5.0f, 25.0f, h - 10.0f};
-        st_ime_lang_rect_ = {76.0f, 5.0f, 28.0f, h - 10.0f};
+        st_ime_mode_rect_ = {49.0f, 5.0f, 24.0f, h - 10.0f};
+        st_ime_lang_rect_ = {74.0f, 5.0f, 26.0f, h - 10.0f};
     } else {
         st_ime_mode_rect_ = {};
-        st_ime_lang_rect_ = {53.0f, 5.0f, 48.0f, h - 10.0f};
+        st_ime_lang_rect_ = {51.0f, 5.0f, 47.0f, h - 10.0f};
     }
-    st_clock_rect_ = {109.0f, 4.0f, 62.0f, h - 8.0f};
-    st_power_rect_ = {w - 34.0f, 5.0f, 29.0f, h - 10.0f};
-    st_quick_rect_ = {st_clock_rect_.Right() + 5.0f, 4.0f, st_power_rect_.x - 8.0f - (st_clock_rect_.Right() + 5.0f), h - 8.0f};
+    st_clock_rect_ = {105.0f, 4.0f, 60.0f, h - 8.0f};
+    st_power_rect_ = {w - 33.0f, 5.0f, 28.0f, h - 10.0f};
+    st_quick_rect_ = {170.0f, 4.0f, st_power_rect_.x - 5.0f - 170.0f, h - 8.0f};
 
     // Zone 1: Mode dot
     if (hov_status_zone_ == StatusZone::ModeDot) {
@@ -1052,8 +1062,8 @@ void BottomDockBar::RenderStatus() {
 
     // Subtle divider between Native Input Indicator and Clock
     dc->DrawLine(
-        D2D1::Point2F(106.5f, 12.0f),
-        D2D1::Point2F(106.5f, h - 12.0f),
+        D2D1::Point2F(102.5f, 12.0f),
+        D2D1::Point2F(102.5f, h - 12.0f),
         div_brush.Get(),
         0.75f);
 
@@ -1071,30 +1081,30 @@ void BottomDockBar::RenderStatus() {
     // Subtle divider between Clock and Quick Cluster
     dc->DrawLine(D2D1::Point2F(st_clock_rect_.Right() + 2.5f, 11.0f), D2D1::Point2F(st_clock_rect_.Right() + 2.5f, h - 11.0f), div_brush.Get(), 0.8f);
 
-    // Zone 3: Wi-Fi + Volume + Battery% Cluster (Click -> Rich Liquid Glass Quick Hub!)
+    // Zone 5: Wi-Fi + Volume + Battery% Cluster (Click -> Rich Liquid Glass Quick Hub!)
     if (flyout_mode_ == FlyoutMode::QuickHub) {
         dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(st_quick_rect_), 9.0f, 9.0f), active_bg.Get());
     } else if (hov_status_zone_ == StatusZone::QuickCluster) {
         dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(st_quick_rect_), 9.0f, 9.0f), hover_bg.Get());
     }
-    float qx = st_quick_rect_.x + 3.0f;
+    float qx = st_quick_rect_.x + 4.0f;
     const wchar_t wifi_g[] = {telemetry_.wifi_connected ? L'\uE701' : L'\uF384', L'\0'};
     dc->DrawTextW(wifi_g, 1, status_icon_format_.Get(), D2D1::RectF(qx, 0.0f, qx + 21.0f, h), telemetry_.wifi_connected ? text.Get() : muted.Get());
-    qx += 22.0f;
+    qx += 21.5f;
 
     const wchar_t vol_g[] = {telemetry_.master_muted || telemetry_.master_volume < 0.01f ? L'\uE74F' : L'\uE767', L'\0'};
     dc->DrawTextW(vol_g, 1, status_icon_format_.Get(), D2D1::RectF(qx, 0.0f, qx + 21.0f, h), text.Get());
-    qx += 22.0f;
+    qx += 21.5f;
 
     if (has_bat) {
         const wchar_t bat_g[] = {telemetry_.battery_charging ? L'\uE83E' : L'\uE83F', L'\0'};
-        dc->DrawTextW(bat_g, 1, status_icon_format_.Get(), D2D1::RectF(qx, 0.0f, qx + 20.0f, h), telemetry_.battery_charging ? accent.Get() : text.Get());
+        dc->DrawTextW(bat_g, 1, status_icon_format_.Get(), D2D1::RectF(qx, 0.0f, qx + 19.0f, h), telemetry_.battery_charging ? accent.Get() : text.Get());
         const std::wstring pct = platform::Utf8ToWide(std::format("{}%", telemetry_.battery_percent));
-        dc->DrawTextW(pct.c_str(), static_cast<UINT32>(pct.size()), status_pct_format_.Get(), D2D1::RectF(qx + 19.5f, 0.0f, st_quick_rect_.Right() - 2.0f, h), muted.Get());
+        dc->DrawTextW(pct.c_str(), static_cast<UINT32>(pct.size()), status_pct_format_.Get(), D2D1::RectF(qx + 18.5f, 0.0f, st_quick_rect_.Right() - 2.0f, h), muted.Get());
     }
 
-    // Subtle divider + Zone 4: Dedicated Power / System T1 Button
-    dc->DrawLine(D2D1::Point2F(st_power_rect_.x - 4.0f, 11.0f), D2D1::Point2F(st_power_rect_.x - 4.0f, h - 11.0f), div_brush.Get(), 0.8f);
+    // Subtle divider + Zone 6: Dedicated Power / System T1 Button
+    dc->DrawLine(D2D1::Point2F(st_power_rect_.x - 2.5f, 11.0f), D2D1::Point2F(st_power_rect_.x - 2.5f, h - 11.0f), div_brush.Get(), 0.8f);
     if (flyout_mode_ == FlyoutMode::Power) {
         dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(st_power_rect_), 9.0f, 9.0f), active_bg.Get());
     } else if (hov_status_zone_ == StatusZone::PowerBtn) {

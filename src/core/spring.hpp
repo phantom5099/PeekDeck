@@ -33,6 +33,13 @@ public:
         settled_ = true;
     }
 
+    void AddVelocity(float delta_velocity) noexcept {
+        velocity_ += delta_velocity;
+        if (std::abs(velocity_) > params_.velocity_epsilon) {
+            settled_ = false;
+        }
+    }
+
     void SetParams(SpringParams params) noexcept { params_ = params; }
 
     // Semi-implicit Euler with sub-stepping for unconditional stability at any refresh rate.

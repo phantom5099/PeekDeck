@@ -76,6 +76,61 @@ std::string ShellScanner::GetAppDataDirUtf8() {
     return WideToUtf8(dir.wstring());
 }
 
+std::string ShellScanner::GetIsolatedSpaceDesktopDirUtf8(std::string_view storage_key_utf8) {
+    if (storage_key_utf8.empty()) {
+        return GetUserDesktopDirUtf8();
+    }
+    const std::wstring local = GetKnownFolderW(FOLDERID_LocalAppData);
+    if (local.empty()) {
+        return GetUserDesktopDirUtf8();
+    }
+    std::wstring clean_key = Utf8ToWide(storage_key_utf8);
+    for (wchar_t& ch : clean_key) {
+        if (ch == L'\\' || ch == L'/' || ch == L':' || ch == L'*' ||
+            ch == L'?' || ch == L'"' || ch == L'<' || ch == L'>' || ch == L'|') {
+            ch = L'_';
+        }
+    }
+    const std::filesystem::path dir = std::filesystem::path(local) / L"PeekDeck" / L"IsolatedSpaces" / clean_key;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return WideToUtf8(dir.wstring());
+}
+
+std::vector<core::DeckItem> ShellScanner::ScanIsolatedDirectoryItems(
+    std::string_view dir_utf8,
+    std::uint64_t start_id) {
+    std::vector<core::DeckItem> items;
+    if (dir_utf8.empty()) {
+        return items;
+    }
+    const std::wstring root = Utf8ToWide(dir_utf8);
+    std::error_code ec;
+    if (!std::filesystem::exists(root, ec)) {
+        return items;
+    }
+
+    std::uint64_t next_id = start_id;
+    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+        if (ec) break;
+        const auto path = entry.path();
+        const std::wstring fname_lower = ToLowerCopy(path.filename().wstring());
+        if (fname_lower == L"desktop.ini" || fname_lower == L"thumbs.db") continue;
+        const DWORD attrs = GetFileAttributesW(path.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_HIDDEN) != 0) continue;
+
+        if (auto item_res = MakeItemFromPath(WideToUtf8(path.wstring()), next_id); item_res) {
+            ++next_id;
+            items.push_back(std::move(*item_res));
+        }
+    }
+
+    std::sort(items.begin(), items.end(), [](const core::DeckItem& a, const core::DeckItem& b) {
+        return a.display_name_utf8 < b.display_name_utf8;
+    });
+    return items;
+}
+
 core::Result<core::DeckItem> ShellScanner::MakeItemFromPath(
     std::string_view utf8_path,
     std::uint64_t id_seed) {
@@ -321,7 +376,17 @@ core::Status ShellScanner::OpenInExplorer(std::string_view utf8_dir) {
 }
 
 core::Status ShellScanner::OpenTerminalAtDesktop() {
-    const std::wstring desk = GetKnownFolderW(FOLDERID_Desktop);
+    return OpenTerminalAtDesktop({});
+}
+
+core::Status ShellScanner::OpenTerminalAtDesktop(std::string_view target_dir_utf8) {
+    const std::wstring desk = target_dir_utf8.empty()
+        ? GetKnownFolderW(FOLDERID_Desktop)
+        : Utf8ToWide(target_dir_utf8);
+    if (!target_dir_utf8.empty() && !desk.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(desk, ec);
+    }
     const std::wstring params = L"-d \"" + desk + L"\"";
 
     SHELLEXECUTEINFOW sei{};
@@ -348,14 +413,20 @@ core::Status ShellScanner::OpenWindowsSettings(std::string_view uri_utf8) {
     return LaunchItem(uri_utf8);
 }
 
-core::Result<std::string> ShellScanner::CreateNewDesktopFolder(std::string_view base_name_utf8) {
-    const std::wstring desk = GetKnownFolderW(FOLDERID_Desktop);
+core::Result<std::string> ShellScanner::CreateNewDesktopFolder(
+    std::string_view base_name_utf8,
+    std::string_view target_dir_utf8) {
+    const std::wstring desk = target_dir_utf8.empty()
+        ? GetKnownFolderW(FOLDERID_Desktop)
+        : Utf8ToWide(target_dir_utf8);
     if (desk.empty()) {
         return std::unexpected(core::Error::Make(
             core::ErrorDomain::ShellCom,
             core::ErrorCode::NotFound,
-            "User desktop folder not found"));
+            "Desktop folder not found"));
     }
+    std::error_code mk_ec;
+    std::filesystem::create_directories(desk, mk_ec);
 
     const std::wstring base = Utf8ToWide(base_name_utf8);
     std::filesystem::path candidate = std::filesystem::path(desk) / base;
@@ -375,14 +446,19 @@ core::Result<std::string> ShellScanner::CreateNewDesktopFolder(std::string_view 
 
 core::Result<std::string> ShellScanner::CreateNewDesktopFile(
     std::string_view base_name_utf8,
-    std::string_view ext_utf8) {
-    const std::wstring desk = GetKnownFolderW(FOLDERID_Desktop);
+    std::string_view ext_utf8,
+    std::string_view target_dir_utf8) {
+    const std::wstring desk = target_dir_utf8.empty()
+        ? GetKnownFolderW(FOLDERID_Desktop)
+        : Utf8ToWide(target_dir_utf8);
     if (desk.empty()) {
         return std::unexpected(core::Error::Make(
             core::ErrorDomain::ShellCom,
             core::ErrorCode::NotFound,
-            "User desktop folder not found"));
+            "Desktop folder not found"));
     }
+    std::error_code mk_ec;
+    std::filesystem::create_directories(desk, mk_ec);
 
     const std::wstring base = Utf8ToWide(base_name_utf8);
     const std::wstring ext = Utf8ToWide(ext_utf8);
@@ -433,16 +509,60 @@ core::Status ShellScanner::DeleteToRecycleBin(std::string_view utf8_path) {
     return {};
 }
 
+core::Status ShellScanner::RecycleDirectoryContentsAndRemove(std::string_view dir_utf8) {
+    if (dir_utf8.empty()) {
+        return {};
+    }
+    const std::filesystem::path root(Utf8ToWide(dir_utf8));
+    std::error_code ec;
+    if (!std::filesystem::exists(root, ec)) {
+        return {};
+    }
+
+    std::vector<std::wstring> children;
+    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+        if (ec) break;
+        children.push_back(entry.path().wstring());
+    }
+
+    if (!children.empty()) {
+        ComPtr<IFileOperation> file_op;
+        if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&file_op))) && file_op) {
+            file_op->SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT);
+            bool any_queued = false;
+            for (const auto& cw : children) {
+                ComPtr<IShellItem> item;
+                if (SUCCEEDED(SHCreateItemFromParsingName(cw.c_str(), nullptr, IID_PPV_ARGS(&item))) && item) {
+                    if (SUCCEEDED(file_op->DeleteItem(item.Get(), nullptr))) {
+                        any_queued = true;
+                    }
+                }
+            }
+            if (any_queued) {
+                (void)file_op->PerformOperations();
+            }
+        }
+    }
+
+    std::filesystem::remove_all(root, ec);
+    return {};
+}
+
 core::Result<std::vector<std::string>> ShellScanner::ImportFilesToDesktop(
     const std::vector<std::string>& source_paths_utf8,
-    bool copy_mode) {
-    const std::wstring desk_w = GetKnownFolderW(FOLDERID_Desktop);
+    bool copy_mode,
+    std::string_view target_dir_utf8) {
+    const std::wstring desk_w = target_dir_utf8.empty()
+        ? GetKnownFolderW(FOLDERID_Desktop)
+        : Utf8ToWide(target_dir_utf8);
     if (desk_w.empty()) {
         return std::unexpected(core::Error::Make(
             core::ErrorDomain::ShellCom,
             core::ErrorCode::NotFound,
             "Desktop path unavailable"));
     }
+    std::error_code mk_ec;
+    std::filesystem::create_directories(desk_w, mk_ec);
 
     ComPtr<IFileOperation> file_op;
     HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&file_op));
@@ -578,7 +698,8 @@ bool ShellScanner::HasClipboardFiles() noexcept {
     return IsClipboardFormatAvailable(CF_HDROP) != FALSE;
 }
 
-core::Result<std::vector<std::string>> ShellScanner::PasteClipboardFilesToDesktop() {
+core::Result<std::vector<std::string>> ShellScanner::PasteClipboardFilesToDesktop(
+    std::string_view target_dir_utf8) {
     if (!IsClipboardFormatAvailable(CF_HDROP) || !OpenClipboard(nullptr)) {
         return std::vector<std::string>{};
     }
@@ -618,7 +739,7 @@ core::Result<std::vector<std::string>> ShellScanner::PasteClipboardFilesToDeskto
     if (files.empty()) {
         return files;
     }
-    return ImportFilesToDesktop(files, copy_mode);
+    return ImportFilesToDesktop(files, copy_mode, target_dir_utf8);
 }
 
 core::Result<std::string> ShellScanner::ReadTextFileUtf8(std::string_view utf8_path) {

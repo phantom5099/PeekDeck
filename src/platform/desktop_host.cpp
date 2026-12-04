@@ -1,15 +1,54 @@
 #include "platform/desktop_host.hpp"
 
 #include "core/log.hpp"
+#include "platform/win32_raii.hpp"
+
+#include <knownfolders.h>
+#include <shlobj.h>
 
 #include <atomic>
+#include <filesystem>
 #include <format>
+#include <fstream>
 
 namespace peek::platform {
 
 namespace {
 
 std::atomic<HWND> g_hidden_def_view{nullptr};
+
+std::filesystem::path GetNativeIconsBackupPath() {
+    PWSTR raw = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw)) && raw != nullptr) {
+        UniqueCoTaskMem<wchar_t> guard(raw);
+        std::filesystem::path dir = std::filesystem::path(raw) / L"PeekDeck";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        return dir / L"native_icons_hidden.bak";
+    }
+    return L"native_icons_hidden.bak";
+}
+
+HWND FindShellDefViewReadOnly() noexcept {
+    HWND progman = FindWindowW(L"Progman", nullptr);
+    if (progman != nullptr) {
+        if (HWND direct = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr); direct != nullptr) {
+            return direct;
+        }
+    }
+    DesktopWindowRefs refs{};
+    EnumWindows(
+        [](HWND top_hwnd, LPARAM lp) -> BOOL {
+            auto* r = reinterpret_cast<DesktopWindowRefs*>(lp);
+            if (HWND dv = FindWindowExW(top_hwnd, nullptr, L"SHELLDLL_DefView", nullptr); dv != nullptr) {
+                r->shell_def_view = dv;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&refs));
+    return refs.shell_def_view;
+}
 
 BOOL CALLBACK FindWorkerWCallback(HWND top_hwnd, LPARAM lparam) noexcept {
     auto* refs = reinterpret_cast<DesktopWindowRefs*>(lparam);
@@ -142,6 +181,12 @@ void DesktopHost::SetNativeIconsHidden(bool hidden) noexcept {
     }
 
     if (hidden) {
+        {
+            std::ofstream out(GetNativeIconsBackupPath(), std::ios::out | std::ios::trunc);
+            if (out) {
+                out << 1 << '\n';
+            }
+        }
         ShowWindow(refs_.shell_def_view, SW_HIDE);
         g_hidden_def_view.store(refs_.shell_def_view, std::memory_order_release);
         native_icons_hidden_ = true;
@@ -150,6 +195,8 @@ void DesktopHost::SetNativeIconsHidden(bool hidden) noexcept {
         ShowWindow(refs_.shell_def_view, SW_SHOW);
         g_hidden_def_view.store(nullptr, std::memory_order_release);
         native_icons_hidden_ = false;
+        std::error_code ec;
+        std::filesystem::remove(GetNativeIconsBackupPath(), ec);
         core::LogInfo("Native SHELLDLL_DefView icons restored.");
     }
 }
@@ -158,7 +205,24 @@ void DesktopHost::RestoreNativeIconsFailSafe() noexcept {
     HWND def_view = g_hidden_def_view.exchange(nullptr, std::memory_order_acq_rel);
     if (def_view != nullptr && IsWindow(def_view)) {
         ShowWindow(def_view, SW_SHOW);
+        std::error_code ec;
+        std::filesystem::remove(GetNativeIconsBackupPath(), ec);
     }
+}
+
+void DesktopHost::RecoverStaleNativeIconsOnStartup() noexcept {
+    if (FindWindowW(L"Progman", nullptr) == nullptr) {
+        return;
+    }
+    std::error_code ec;
+    const auto bak = GetNativeIconsBackupPath();
+    if (!std::filesystem::exists(bak, ec)) {
+        return;
+    }
+    if (HWND def_view = FindShellDefViewReadOnly(); def_view != nullptr && IsWindow(def_view)) {
+        ShowWindow(def_view, SW_SHOW);
+    }
+    std::filesystem::remove(bak, ec);
 }
 
 core::PxRect DesktopHost::GetPrimaryMonitorRectPx() noexcept {

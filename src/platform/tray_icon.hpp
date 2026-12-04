@@ -16,6 +16,8 @@ inline constexpr UINT kTrayCmdExit = 2004;
 inline constexpr UINT kTrayCmdOpenRibbon = 2005;
 inline constexpr UINT kTrayCmdToggleDock = 2006;
 inline constexpr UINT kTrayCmdToggleHideTaskbar = 2010;
+inline constexpr UINT kTrayCmdPanicSwitchNow = 2011;
+inline constexpr UINT kTrayCmdRelaunchAdmin = 2012;
 
 class TrayIcon {
 public:
@@ -32,6 +34,7 @@ public:
         HWND owner_hwnd,
         bool peek_desktop_active,
         bool hud_visible,
+        bool is_admin,
         const core::ShellModulesConfig& cfg) const noexcept;
 
 private:

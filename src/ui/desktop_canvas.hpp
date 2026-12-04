@@ -3,11 +3,15 @@
 #include "core/deck_model.hpp"
 #include "core/error.hpp"
 #include "core/shell_models.hpp"
+#include "core/space_manager.hpp"
 #include "core/spring.hpp"
+#include "core/swipe_pager.hpp"
 #include "platform/desktop_host.hpp"
 #include "platform/desktop_watcher.hpp"
 #include "platform/drop_target.hpp"
+#include "platform/panic_raw_input.hpp"
 #include "platform/tray_icon.hpp"
+#include "platform/win_event_guard.hpp"
 #include "render/dcomp_window.hpp"
 #include "render/graphics_device.hpp"
 #include "ui/bottom_dock.hpp"
@@ -31,6 +35,7 @@ namespace peek::ui {
 inline constexpr UINT kWmIconsBatchReady = WM_APP + 120;
 inline constexpr UINT kWmDesktopFilesChanged = WM_APP + 121;
 inline constexpr UINT kWmFinishDeckRename = WM_APP + 122;
+inline constexpr UINT kWmCompositeWinEvent = WM_APP + 123;
 
 struct PerfTelemetry {
     double last_desktop_render_ms{0.0};
@@ -59,6 +64,9 @@ public:
     void SetPeekDesktopActive(bool active) noexcept;
     void ToggleDesktopMode() noexcept { SetPeekDesktopActive(!peek_mode_active_); }
     [[nodiscard]] bool IsPeekDesktopActive() const noexcept { return peek_mode_active_; }
+
+    // Instant <16ms emergency switch to the ★ Safe Target isolated desktop & study workflow
+    void TriggerPanicSwitch() noexcept;
 
     void RescanDesktopAndLoadIcons();
     void LoadIconsSynchronouslyForBench();
@@ -98,12 +106,40 @@ private:
     static LRESULT CALLBACK WndProcStatic(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept;
     LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp) noexcept;
 
+    [[nodiscard]] core::DesktopWorkspace& CurrentWorkspace() noexcept {
+        return spaces_.ActiveSpace().CurrentPage();
+    }
+    [[nodiscard]] const core::DesktopWorkspace& CurrentWorkspace() const noexcept {
+        return spaces_.ActiveSpace().CurrentPage();
+    }
+
     [[nodiscard]] core::Status EnsureResources();
     [[nodiscard]] core::GridCell CurrentMaxGridBounds() const noexcept;
     [[nodiscard]] std::string LayoutFilePathUtf8() const;
+    [[nodiscard]] std::string SpacesFilePathUtf8() const;
+    [[nodiscard]] std::string SpaceTargetDirUtf8(std::size_t space_idx) const;
+    [[nodiscard]] std::string ActiveSpaceTargetDirUtf8() const;
+    void DestroyConfirmedSpace(std::size_t space_idx);
+    [[nodiscard]] static double MonotonicSeconds() noexcept;
 
     void SaveLayout() const;
     void SyncHoverSprings();
+    void SyncPagerWithActiveSpace(bool animate) noexcept;
+    void SyncCompositeGuardWatchList();
+    void ScheduleCompositeCalibration() noexcept;
+    void ScheduleCompositeVerification() noexcept;
+    void CalibrateActiveCompositesNow() noexcept;
+    void VerifyActiveCompositesNow();
+    void HandleCompositeWindowDestroyed(HWND destroyed_hwnd);
+
+    void CommitOverviewTransition(
+        std::size_t origin_space_idx,
+        bool space_or_workflow_changed,
+        std::uint64_t preferred_focus_wid,
+        std::optional<std::uint32_t> activate_composite_id);
+
+    void ApplyDraggedItemEdgePageFlip(core::EdgeFlipAction flip_action);
+
     void DrainPendingIcons();
     void StartAsyncIconLoading();
     void StopAsyncIconLoading();
@@ -145,8 +181,11 @@ private:
     bool hotkey_registered_{false};
     bool ribbon_hotkey_alt_tilde_{false};
     bool ribbon_hotkey_ctrl_alt_tab_{false};
+    bool panic_backup_hotkey_registered_{false};
     bool hot_corner_timer_active_{false};
     bool shell_refresh_timer_active_{false};
+    bool calibrate_timer_active_{false};
+    bool verify_timer_active_{false};
     bool peek_mode_active_{true};
     int icon_size_preset_{1}; // 0=Small, 1=Medium, 2=Large
     core::ShellModulesConfig shell_cfg_{};
@@ -154,6 +193,8 @@ private:
     platform::DesktopHost desktop_host_;
     platform::TrayIcon tray_icon_;
     platform::DesktopWatcher watcher_;
+    platform::PanicRawInputDetector panic_detector_;
+    platform::WinEventCompositeGuard composite_guard_;
     platform::ComPtr<platform::DesktopDropTarget> drop_target_;
     render::GraphicsDevice gfx_;
     render::DCompSurfaceWindow surface_;
@@ -163,7 +204,8 @@ private:
     BottomDockBar bottom_dock_;
 
     core::DesktopLayoutEngine layout_engine_{};
-    core::DesktopWorkspace workspace_{};
+    core::SpaceManager spaces_{};
+    core::SwipePager swipe_pager_{};
     std::vector<core::DockPinnedApp> favorites_extra_;
     std::vector<core::Spring1D> hover_springs_;
     IconAtlas icons_;
@@ -215,6 +257,7 @@ private:
     platform::ComPtr<ID2D1SolidColorBrush> hud_bg_brush_;
     platform::ComPtr<ID2D1SolidColorBrush> hud_accent_brush_;
     platform::ComPtr<ID2D1SolidColorBrush> placeholder_brush_;
+    platform::ComPtr<ID2D1SolidColorBrush> dot_inactive_brush_;
 };
 
 } // namespace peek::ui
